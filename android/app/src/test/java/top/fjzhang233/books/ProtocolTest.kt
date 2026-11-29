@@ -1,6 +1,10 @@
 package top.fjzhang233.books
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.cancelAndJoin
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
@@ -8,6 +12,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProtocolTest {
+    @Test fun delayedSessionExpiryCannotInvalidateAReplacementSession() {
+        val delayed = ApiFailure(401, "expired", sessionExpired = true, httpStatus = 401, authGeneration = 7)
+        assertTrue(delayed.isCurrentSessionExpiry(7))
+        assertFalse(delayed.isCurrentSessionExpiry(8))
+        assertFalse(ApiFailure(401, "stale", sessionExpired = false).isCurrentSessionExpiry(7))
+    }
+
     @Test fun revokedImageRequestIsASessionExpiry() = runBlocking {
         val server=MockWebServer();server.start()
         try {
@@ -59,6 +70,59 @@ class ProtocolTest {
             assertEquals("480",request.getHeader("X-Timezone-Offset"))
             assertEquals("Asia/Shanghai",request.getHeader("X-Timezone-Name"))
         } finally { server.shutdown() }
+    }
+    @Test fun a401FromTheTokenUsedBeforeRotationDoesNotExpireTheNewSession() = runBlocking {
+        val server = MockWebServer(); server.start()
+        try {
+            var currentToken = "synthetic-old-token"
+            val arrived = java.util.concurrent.CountDownLatch(1)
+            val releaseResponse = java.util.concurrent.CountDownLatch(1)
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    arrived.countDown()
+                    check(releaseResponse.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    return MockResponse().setResponseCode(401).setBody("""{"success":false,"errorCode":202002}""")
+                }
+            }
+            val failure = supervisorScope {
+                val api = BooksApi("http://127.0.0.1:${server.port}") { currentToken }
+                val pending = async(Dispatchers.IO) { api.accounts() }
+                assertTrue("Request was not dispatched", arrived.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                currentToken = "synthetic-new-token"
+                releaseResponse.countDown()
+                runCatching { pending.await() }.exceptionOrNull() as ApiFailure
+            }
+            assertFalse(failure.sessionExpired)
+        } finally { server.shutdown() }
+    }
+    @Test fun cancellingAnInFlightApiRequestFinishesItsCallerBeforeAReleasedResponse() = runBlocking {
+        val server = MockWebServer()
+        val arrived = java.util.concurrent.CountDownLatch(1)
+        val releaseResponse = java.util.concurrent.CountDownLatch(1)
+        val responseReleased = java.util.concurrent.CountDownLatch(1)
+        val clientCallFinished = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                arrived.countDown()
+                check(releaseResponse.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                return MockResponse().setBody("""{"success":true,"result":[]}""").also { responseReleased.countDown() }
+            }
+        }
+        server.start()
+        try {
+            val api = BooksApi("http://127.0.0.1:${server.port}", onTiming = { _, _ -> clientCallFinished.countDown() }) { "synthetic-session" }
+            val pending = async(Dispatchers.IO) { api.accounts() }
+            assertTrue("Request was not dispatched", arrived.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            pending.cancelAndJoin()
+            assertTrue(pending.isCancelled)
+            assertTrue("OkHttp call did not report cancellation before a response was released", clientCallFinished.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            releaseResponse.countDown()
+            assertTrue("Fixture did not release the late response", responseReleased.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(pending.isCancelled)
+        } finally {
+            releaseResponse.countDown()
+            server.shutdown()
+        }
     }
     @Test fun native404IsUpgradeMessage() = runBlocking {
         val server=MockWebServer(); server.start()
@@ -159,5 +223,25 @@ class ProtocolTest {
             server.enqueue(MockResponse().setBody("{\"success\":true,\"result\":[]}"));api.dailyRange(start,end)
             val statistics=server.takeRequest();assertEquals(start.toString(),statistics.requestUrl!!.queryParameter("start_time"));assertEquals(end.toString(),statistics.requestUrl!!.queryParameter("end_time"));assertEquals("false",statistics.requestUrl!!.queryParameter("use_transaction_timezone"));assertEquals("Asia/Shanghai",statistics.getHeader("X-Timezone-Name"))
         }finally{server.shutdown()}
+    }
+
+    @Test fun ledgerContinuationIncludesTheFirstUnseenSequenceAndKeepsTheDayLowerBound() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val api = BooksApi("http://127.0.0.1:${server.port}") { "synthetic-session" }
+            val day = "2026-11-01"
+            val start = BooksApi.dayBounds(day).first * 1_000
+            val cursor = start + 321
+            server.enqueue(MockResponse().setBody(
+                """{"success":true,"result":{"items":[],"nextTimeSequenceId":"${cursor - 1}"}}""",
+            ))
+            val page = api.ledgerPage(1, "2026-11", day, cursor)
+            val query = requireNotNull(server.takeRequest().requestUrl)
+            assertEquals(start.toString(), query.queryParameter("min_time"))
+            assertEquals(cursor.toString(), query.queryParameter("max_time"))
+            assertEquals("1", query.queryParameter("page"))
+            assertEquals(cursor - 1, page.nextCursor)
+            assertTrue(page.items.isEmpty())
+        }
     }
 }

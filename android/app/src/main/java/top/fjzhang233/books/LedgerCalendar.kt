@@ -132,7 +132,11 @@ internal fun calendarLunarLabel(date:LocalDate):String {
                                 LedgerTransactionRow(row,index==0,Modifier.testTag("calendar-transaction-${row.id()}")){detailId=row.id()}
                             }
                         }
-                        if(vm.hasMoreTransactions)item{TextButton(onClick=vm::loadMore,modifier=Modifier.fillMaxWidth()){Text("加载更多")}}
+                    }
+                    if (vm.ledgerDay == selected.toString() && vm.hasMoreTransactions) item {
+                        TextButton(onClick = vm::loadMore, enabled = vm.canAppendLedger, modifier = Modifier.fillMaxWidth()) {
+                            Text(vm.ledgerAppendLabel)
+                        }
                     }
                 }
                 if(selected!=today)FloatingActionButton(onClick=::current,modifier=Modifier.align(Alignment.BottomEnd).padding(end=16.dp,bottom=16.dp).size(56.dp).testTag("calendar-today"),shape=CircleShape,containerColor=ledgerColors.surface,contentColor=ledgerColors.accent){Text("今",fontSize=20.sp,fontWeight=FontWeight.Bold)}

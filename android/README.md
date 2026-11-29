@@ -14,6 +14,18 @@ cd android
 
 如模拟器宿主代理导致 `10.0.2.2` 不可用，可针对明确选定的隔离模拟器配置 `adb -s <模拟器ID> reverse tcp:18090 tcp:18090`，并以 `-PdebugApiBaseUrl=http://127.0.0.1:18090` 重建；合成 OIDC 夹具同时转发 18091。后端 RootUrl 与合成 issuer 也须使用对应回环地址，不修改正式网络策略。集成测试从目标应用私有 `files/qa-config.json` 读取合成输入，禁止把账号密码放入 runner 参数或提交到 Git。
 
+首页流水自动分页 UI 回归使用独立的内嵌合成服务 `127.0.0.1:18096`，不需要 `qa-config.json` 或真实账号。运行该测试时须使用相同地址构建并安装目标 APK 与测试 APK：
+
+```sh
+cd android
+./gradlew -PdebugApiBaseUrl=http://127.0.0.1:18096 assembleDebug assembleDebugAndroidTest
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell am instrument -w -e class top.fjzhang233.books.LedgerPaginationUiTest top.fjzhang233.books.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+该测试内的 MockWebServer 监听模拟器回环端口 18096，覆盖自动追加、失败重试、空页推进、终页滚动锚点、切月和保存时的在途响应取消，以及当前令牌过期时保留重新登录提示。若构建地址不是 `127.0.0.1:18096`，该测试会按条件跳过，不能把跳过记录为通过。
+
 Debug 网络配置仅额外允许模拟器 `10.0.2.2` 和本机 `127.0.0.1` 的 HTTP。Release 固定 HTTPS 且不允许明文。测试仅用隔离后端及合成账号，不使用生产账户或令牌；未配置真实集成测试输入时跳过集成用例，不把跳过当通过。
 
 Release 签名只读取环境 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；缺项失败，绝不退回 Debug 签名。私钥、密码和渲染的签名文件禁止进入源码、日志或 Release。正式签名/资产发布流程见 [Android 发布手册](../docs/family-review/android-release.md)。

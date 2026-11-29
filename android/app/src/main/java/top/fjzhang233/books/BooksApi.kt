@@ -22,8 +22,17 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-data class LedgerPage(val items:List<JSONObject>,val hasMore:Boolean)
-class ApiFailure(val code: Int, message: String, val sessionExpired: Boolean = false, val httpStatus:Int?=null) : IOException(message)
+data class LedgerPage(val items: List<JSONObject>, val nextCursor: Long?)
+class ApiFailure(
+    val code: Int,
+    message: String,
+    val sessionExpired: Boolean = false,
+    val httpStatus: Int? = null,
+    internal val authGeneration: Long? = null,
+) : IOException(message)
+internal data class ApiAuthSnapshot(val token: String?, val generation: Long)
+internal fun ApiFailure.isCurrentSessionExpiry(authGeneration: Long) =
+    sessionExpired && this.authGeneration == authGeneration
 fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull { optJSONObject(it) }
 fun JSONObject.array(key: String): List<JSONObject> = optJSONArray(key)?.objects().orEmpty()
 fun JSONObject.id(key: String = "id"): String = optString(key, "0")
@@ -33,7 +42,13 @@ fun parseMinor(input: String): Long {
     return BigDecimal(input.trim()).movePointRight(2).setScale(0, RoundingMode.UNNECESSARY).longValueExact().also { require(it > 0) { "金额必须大于零" } }
 }
 
-class BooksApi(private val base: String, private val onTiming:(String,Long)->Unit={_,_->}, private val tokenProvider: () -> String?) {
+class BooksApi internal constructor(
+    private val base: String,
+    private val onTiming: (String, Long) -> Unit = { _, _ -> },
+    private val authSnapshotProvider: (() -> ApiAuthSnapshot)? = null,
+    private val tokenProvider: () -> String?,
+) {
+    private fun authSnapshot() = authSnapshotProvider?.invoke() ?: ApiAuthSnapshot(tokenProvider(), 0L)
     val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).build()
     private val entityClient=client.newBuilder().retryOnConnectionFailure(false).build()
@@ -47,21 +62,24 @@ class BooksApi(private val base: String, private val onTiming:(String,Long)->Uni
         require(isEntityWritePath(path)){"不支持的资料保存路径"}
         return requestCancellable(path,payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()),true,null,entityClient)
     }
-    private fun buildRequest(path:String,body:RequestBody?,auth:Boolean,overrideToken:String?):Request {
+    private fun buildRequest(path:String,body:RequestBody?,auth:Boolean,requestToken:String?):Request {
         require(path.startsWith("/api/"))
         val req = Request.Builder().url(base.trimEnd('/') + path).header("X-Timezone-Name", "Asia/Shanghai")
             .header("X-Timezone-Offset", "480").header("User-Agent", "FamilyBooks/${BuildConfig.VERSION_NAME} (Android ${android.os.Build.VERSION.RELEASE.orEmpty().filter { it in ' '..'~' && it != '(' && it != ')' }.take(40).ifEmpty { '?'.toString() }})")
-        if (auth) (overrideToken ?: tokenProvider())?.let { req.header("Authorization", "Bearer $it") }
+        if (auth) requestToken?.let { req.header("Authorization", "Bearer $it") }
         if (body != null) req.post(body)
         return req.build()
     }
-    private fun parseResponse(path:String,response:okhttp3.Response,auth:Boolean,overrideToken:String?):Any {
+    private fun parseResponse(path:String,response:okhttp3.Response,auth:Boolean,overrideToken:String?,requestToken:String?,requestAuthSnapshot:ApiAuthSnapshot?):Any {
             if (response.code == 404 && path.contains("native")) throw ApiFailure(404, "服务端尚未支持原生 Pocket ID 登录，请先使用本地密码或升级服务端")
             if (response.code == 404 && path.endsWith("/transaction/categories/move.json")) throw ApiFailure(404, "服务端尚未支持分类排序，请先升级服务端", httpStatus = 404)
             val obj = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrElse { throw ApiFailure(response.code, "服务响应异常，请稍后重试",httpStatus=response.code) }
             if (!response.isSuccessful || !obj.optBoolean("success")) {
                 val code = obj.optInt("errorCode", response.code)
-                val expired = response.code == 401 && auth && overrideToken == null && tokenProvider() != null
+                val currentAuth = authSnapshot()
+                val expired = response.code == 401 && auth && overrideToken == null &&
+                    requestToken != null && currentAuth.token == requestToken &&
+                    requestAuthSnapshot != null && currentAuth.generation == requestAuthSnapshot.generation
                 val message = if (expired) "登录已过期或被撤销，请重新登录" else when (code) {
                     206006 -> "该分类仍被交易或模板使用，不能删除；可选择隐藏"
                     206013 -> "分类已在其他设备变更，请刷新并重新评审后再保存"
@@ -73,24 +91,28 @@ class BooksApi(private val base: String, private val onTiming:(String,Long)->Uni
                     201011 -> "本地密码不正确，请重新输入"
                     else -> if (response.code == 401) "认证未通过，请核对密码或二步验证码" else "操作未完成（$code），请检查输入或稍后重试"
                 }
-                throw ApiFailure(code, message, expired,response.code)
+                throw ApiFailure(code, message, expired, response.code, requestAuthSnapshot?.generation.takeIf { expired })
             }
             return obj.opt("result") ?: JSONObject.NULL
     }
     private suspend fun requestCancellable(path:String,body:RequestBody?,auth:Boolean,overrideToken:String?=null,callClient:OkHttpClient=client):Any=suspendCancellableCoroutine{continuation->
         val started=SystemClock.elapsedRealtime();val label=path.substringBefore('?').removePrefix("/").replace('/','.')
-        val call=callClient.newCall(buildRequest(path,body,auth,overrideToken))
+        val requestAuthSnapshot = if (auth && overrideToken == null) authSnapshot() else null
+        val requestToken = if (auth) overrideToken ?: requestAuthSnapshot?.token else null
+        val call=callClient.newCall(buildRequest(path,body,auth,requestToken))
         continuation.invokeOnCancellation{call.cancel()}
         call.enqueue(object:okhttp3.Callback{
             override fun onFailure(call:okhttp3.Call,error:IOException){onTiming(label,SystemClock.elapsedRealtime()-started);if(continuation.isActive)continuation.resumeWithException(error)}
             override fun onResponse(call:okhttp3.Call,response:okhttp3.Response){
-                try{response.use{result->val parsed=parseResponse(path,result,auth,overrideToken);if(continuation.isActive)continuation.resume(parsed)}}catch(error:Exception){if(continuation.isActive)continuation.resumeWithException(error)}finally{onTiming(label,SystemClock.elapsedRealtime()-started)}
+                try{response.use{result->val parsed=parseResponse(path,result,auth,overrideToken,requestToken,requestAuthSnapshot);if(continuation.isActive)continuation.resume(parsed)}}catch(error:Exception){if(continuation.isActive)continuation.resumeWithException(error)}finally{onTiming(label,SystemClock.elapsedRealtime()-started)}
             }
         })
     }
     private fun request(path: String, body: RequestBody?, auth: Boolean, overrideToken: String? = null, callClient:OkHttpClient=client): Any {
-        callClient.newCall(buildRequest(path,body,auth,overrideToken)).execute().use { response ->
-            return parseResponse(path,response,auth,overrideToken)
+        val requestAuthSnapshot = if (auth && overrideToken == null) authSnapshot() else null
+        val requestToken = if (auth) overrideToken ?: requestAuthSnapshot?.token else null
+        callClient.newCall(buildRequest(path,body,auth,requestToken)).execute().use { response ->
+            return parseResponse(path,response,auth,overrideToken,requestToken,requestAuthSnapshot)
         }
     }
     suspend fun upload(bytes: ByteArray, mime: String): JSONObject {
@@ -102,9 +124,15 @@ class BooksApi(private val base: String, private val onTiming:(String,Long)->Uni
     }
     suspend fun picture(path: String): ByteArray = withContext(Dispatchers.IO) {
         require(path.startsWith("/api/v1/family/pictures/"))
-        val req = Request.Builder().url(base.trimEnd('/') + path).header("Authorization", "Bearer ${tokenProvider().orEmpty()}").build()
+        val requestAuthSnapshot = authSnapshot()
+        val requestToken = requestAuthSnapshot.token
+        val req = Request.Builder().url(base.trimEnd('/') + path).header("Authorization", "Bearer ${requestToken.orEmpty()}").build()
         client.newCall(req).execute().use { response ->
-            if (response.code == 401) throw ApiFailure(401,"登录已过期或被撤销，请重新登录",true)
+            if (response.code == 401) {
+                val currentAuth = authSnapshot()
+                val expired = requestToken != null && currentAuth == requestAuthSnapshot
+                throw ApiFailure(401, "登录已过期或被撤销，请重新登录", expired, authGeneration = requestAuthSnapshot.generation.takeIf { expired })
+            }
             if (!response.isSuccessful) throw ApiFailure(response.code, "图片加载失败")
             val body = response.body ?: throw IOException("图片为空")
             val max = 12 * 1024 * 1024; require(body.contentLength() <= max)
@@ -154,12 +182,14 @@ class BooksApi(private val base: String, private val onTiming:(String,Long)->Uni
     suspend fun tags() = (call("/api/v1/transaction/tags/list.json") as JSONArray).objects()
     suspend fun tagGroups() = (call("/api/v1/transaction/tags/groups/list.json") as JSONArray).objects()
     suspend fun transactions(page:Int,month:String?=null,day:String?=null):List<JSONObject> = ledgerPage(page,month,day).items
-    suspend fun ledgerPage(page: Int, month:String?=null, day:String?=null): LedgerPage {
+    suspend fun ledgerPage(page: Int, month: String? = null, day: String? = null, cursor: Long? = null): LedgerPage {
         val bounds=day?.let{dayBounds(it)}?:month?.let { monthBounds(it) }
-        val range=if(bounds==null) "" else "&min_time=${Math.multiplyExact(bounds.first,1000)}&max_time=${Math.addExact(Math.multiplyExact(bounds.second,1000),999)}"
-        val result=call("/api/v1/transactions/list.json?count=30&page=$page&with_pictures=true&with_count=true$range") as JSONObject
-        val items=result.array("items");val total=result.optLong("totalCount",-1)
-        return LedgerPage(items,if(total>=0)page.toLong()*30<total else items.size==30)
+        val upperBound = bounds?.let { Math.addExact(Math.multiplyExact(it.second, 1000), 999) }
+        val minTime = bounds?.let { "&min_time=${Math.multiplyExact(it.first, 1000)}" }.orEmpty()
+        // The server returns the first unseen time sequence and max_time is inclusive.
+        val maxTime = listOfNotNull(upperBound, cursor).minOrNull()?.let { "&max_time=$it" }.orEmpty()
+        val result = call("/api/v1/transactions/list.json?count=30&page=$page&with_pictures=true$minTime$maxTime") as JSONObject
+        return LedgerPage(result.array("items"), result.optString("nextTimeSequenceId").toLongOrNull()?.takeIf { it > 0 })
     }
     suspend fun dailyAmounts(month:String):List<JSONObject> {
         val bounds=monthBounds(month)

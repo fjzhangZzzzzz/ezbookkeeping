@@ -21,6 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -58,6 +61,7 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.scene.DialogSceneStrategy
 import androidx.navigation3.ui.NavDisplay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -67,6 +71,7 @@ import java.time.Instant
 import java.time.ZoneId
 
 private val pictureSlots=Semaphore(2)
+private const val LEDGER_PREFETCH_ROWS = 6
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<BooksModel>()
@@ -416,26 +421,59 @@ internal fun transactionLabel(item: JSONObject): String = if(item.optInt("type")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun TransactionsPage(vm: BooksModel, showTransactionSheets: Boolean, openStatistics: (CategoryStatisticsPage) -> Unit) {
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val listState = key(vm.ledgerMonth, vm.ledgerDay) { rememberLazyListState() }
+    val groups = remember(vm.transactions) {
+        vm.transactions.groupBy { Instant.ofEpochSecond(it.optLong("time")).atZone(ZoneId.of("Asia/Shanghai")).toLocalDate().toString() }
+    }
+    val transactionPositions by rememberUpdatedState(remember(vm.transactions) {
+        vm.transactions.mapIndexed { index, transaction -> "transaction-${transaction.id()}" to index }.toMap()
+    })
+    val snapshotRevision = vm.ledgerSnapshotRevision
+    val snapshotMonth = vm.ledgerMonth
+    val snapshotDay = vm.ledgerDay
+    LaunchedEffect(listState, vm, snapshotRevision, snapshotMonth, snapshotDay) {
+        snapshotFlow {
+            if (vm.ledgerSnapshotRevision != snapshotRevision ||
+                vm.ledgerMonth != snapshotMonth || vm.ledgerDay != snapshotDay
+            ) return@snapshotFlow null
+            if (!vm.canAppendLedger || vm.ledgerAppendFailed) return@snapshotFlow null
+            val visible = listState.layoutInfo.visibleItemsInfo
+            if (visible.isEmpty()) return@snapshotFlow null
+            val lastRow = visible.mapNotNull { (it.key as? String)?.let(transactionPositions::get) }.maxOrNull()
+            val nearEnd = lastRow != null && transactionPositions.size - lastRow - 1 <= LEDGER_PREFETCH_ROWS
+            val cursor = vm.ledgerNextCursor ?: return@snapshotFlow null
+            if (nearEnd || vm.transactions.isEmpty()) {
+                Triple(cursor, vm.ledgerAppendGeneration, snapshotRevision)
+            } else null
+        }.collect { trigger ->
+            if (trigger != null && trigger.first == vm.ledgerNextCursor &&
+                trigger.second == vm.ledgerAppendGeneration && trigger.third == vm.ledgerSnapshotRevision &&
+                !vm.ledgerAppendFailed
+            ) vm.loadMore()
+        }
+    }
     val daily=vm.dailyAmounts.associateBy{it.optString("date")}
     val amounts=vm.dailyAmounts.flatMap{it.array("amounts")}
     fun total(field:String)=amounts.filter{it.optString("currency")=="CNY"}.fold(java.math.BigInteger.ZERO){sum,item->sum+item.optString(field,"0").toBigInteger()}
     val income=total("incomeAmount");val expense=total("expenseAmount");val hasForeign=amounts.any{it.optString("currency")!="CNY"}
-    LazyColumn(Modifier.fillMaxSize().testTag("ledger-list"),contentPadding=PaddingValues(bottom=100.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+    LazyColumn(Modifier.fillMaxSize().testTag("ledger-list"), state = listState, contentPadding=PaddingValues(bottom=52.dp)) {
         if (!vm.ledgerNeedsRefresh) {
-        item {
-            Column(Modifier.fillMaxWidth().heightIn(min=132.dp).padding(horizontal=16.dp,vertical=18.dp)) {
-                Text("月支出 · CNY",fontSize=14.sp,color=ledgerColors.text)
-                Text(money(expense.toString()),color=ledgerColors.text,fontSize=28.sp,lineHeight=34.sp,modifier=Modifier.padding(top=2.dp,bottom=8.dp).testTag("ledger-month-expense"))
-                Text("月收入 ${money(income.toString())}    本月结余 ${money((income-expense).toString())}",color=ledgerColors.text,fontSize=14.sp)
-                if(hasForeign) Text("外币未计入 CNY 汇总",Modifier.padding(top=6.dp),fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            item {
+                Column(Modifier.fillMaxWidth().heightIn(min=132.dp).padding(horizontal=16.dp,vertical=18.dp)) {
+                    Text("月支出 · CNY",fontSize=14.sp,color=ledgerColors.text)
+                    Text(money(expense.toString()),color=ledgerColors.text,fontSize=28.sp,lineHeight=34.sp,modifier=Modifier.padding(top=2.dp,bottom=8.dp).testTag("ledger-month-expense"))
+                    Text("月收入 ${money(income.toString())}    本月结余 ${money((income-expense).toString())}",color=ledgerColors.text,fontSize=14.sp)
+                    if(hasForeign) Text("外币未计入 CNY 汇总",Modifier.padding(top=6.dp),fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
-        }
         if (vm.ledgerDay == null) item {
-            when {
-                vm.weeklyRefreshFailed -> TextButton(onClick = vm::retryWeeklyRefresh) { Text("重试最近七日汇总") }
-                vm.weeklyNeedsRefresh -> Text("最近七日汇总更新中", Modifier.padding(16.dp))
-                else -> WeeklySpendingCard(vm.weeklyAmounts)
+            Column(Modifier.padding(top = if (vm.ledgerNeedsRefresh) 0.dp else 10.dp)) {
+                when {
+                    vm.weeklyRefreshFailed -> TextButton(onClick = vm::retryWeeklyRefresh) { Text("重试最近七日汇总") }
+                    vm.weeklyNeedsRefresh -> Text("最近七日汇总更新中", Modifier.padding(16.dp))
+                    else -> WeeklySpendingCard(vm.weeklyAmounts)
+                }
             }
         }
         if(vm.ledgerDay!=null)item{TextButton(onClick={vm.changeLedgerDay(null)},modifier=Modifier.fillMaxWidth()){Text("${vm.ledgerDay} · 返回全月")}}
@@ -443,27 +481,46 @@ internal fun transactionLabel(item: JSONObject): String = if(item.optInt("type")
             if (!vm.ledgerRefreshFailed) item { Text("正在读取最新流水", Modifier.padding(16.dp)) }
             return@LazyColumn
         }
-        if(vm.transactions.isEmpty()&&!vm.busy) item{EmptyState("还没有流水","点击「记一笔」，记录第一笔收支。")}
-        vm.transactions.groupBy{Instant.ofEpochSecond(it.optLong("time")).atZone(ZoneId.of("Asia/Shanghai")).toLocalDate().toString()}.forEach{(date,rows)->
+        if (vm.transactions.isEmpty() && !vm.busy && !vm.hasMoreTransactions) {
+            item { EmptyState("还没有流水", "点击「记一笔」，记录第一笔收支。") }
+        }
+        groups.forEach { (date, rows) ->
             item(key="day-$date") {
-                Surface(Modifier.fillMaxWidth().padding(horizontal=12.dp),shape=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),color=ledgerColors.surface) {
-                    Column {
-                        val cny=daily[date]?.array("amounts")?.firstOrNull{it.optString("currency")==DEFAULT_LEDGER_CURRENCY}
-                        val dayIncome=cny?.optString("incomeAmount")?.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO
-                        val dayExpense=cny?.optString("expenseAmount")?.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO
-                        Row(Modifier.fillMaxWidth().heightIn(min=40.dp).padding(horizontal=12.dp,vertical=8.dp),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
-                            Text(date.substring(5).replace('-','.')+if(date==java.time.LocalDate.now(ZoneId.of("Asia/Shanghai")).toString())" 今天" else "",fontSize=14.sp,fontWeight=FontWeight.Bold)
-                            Text(ledgerDaySummary(dayIncome,dayExpense),fontSize=12.sp,fontWeight=FontWeight.Bold)
-                        }
-                        rows.forEachIndexed{index,item->
-                            LedgerTransactionRow(item,index==0,Modifier.testTag("transaction-${item.id()}"),
-                                showAccount=true,enabled=!vm.busy){selectedId=item.id()}
-                        }
+                Surface(
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp),
+                    shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
+                    color = ledgerColors.surface,
+                ) {
+                    val cny=daily[date]?.array("amounts")?.firstOrNull{it.optString("currency")==DEFAULT_LEDGER_CURRENCY}
+                    val dayIncome=cny?.optString("incomeAmount")?.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO
+                    val dayExpense=cny?.optString("expenseAmount")?.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO
+                    Row(Modifier.fillMaxWidth().heightIn(min=40.dp).padding(horizontal=12.dp,vertical=8.dp),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
+                        Text(date.substring(5).replace('-','.')+if(date==java.time.LocalDate.now(ZoneId.of("Asia/Shanghai")).toString())" 今天" else "",fontSize=14.sp,fontWeight=FontWeight.Bold)
+                        Text(ledgerDaySummary(dayIncome,dayExpense),fontSize=12.sp,fontWeight=FontWeight.Bold)
                     }
                 }
             }
+            itemsIndexed(rows, key = { _, row -> "transaction-${row.id()}" }) { index, row ->
+                Surface(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    shape = if (index == rows.lastIndex) RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp)
+                        else RoundedCornerShape(0.dp),
+                    color = ledgerColors.surface,
+                ) {
+                    LedgerTransactionRow(row, index == 0, Modifier.testTag("transaction-${row.id()}"),
+                        showAccount = true, enabled = !vm.busy) { selectedId = row.id() }
+                }
+            }
         }
-        if(vm.hasMoreTransactions) item{TextButton(onClick=vm::loadMore,enabled=!vm.busy,modifier=Modifier.fillMaxWidth()){Text("加载更多")}}
+        item(key = "ledger-append") {
+            Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+                if (vm.ledgerAppending) {
+                    CircularProgressIndicator(Modifier.size(20.dp).testTag("ledger-appending"), strokeWidth = 2.dp)
+                } else if (vm.ledgerAppendFailed) {
+                    TextButton(onClick = vm::loadMore, enabled = vm.canAppendLedger) { Text(vm.ledgerAppendLabel) }
+                }
+            }
+        }
     }
     if (showTransactionSheets) vm.transactions.selectedTransaction(selectedId)?.let { item ->
         LedgerTransactionDetails(vm, item, openStatistics) { selectedId = null }

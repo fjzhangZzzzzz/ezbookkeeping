@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -25,6 +27,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import android.util.Base64
 
 /** A committed write must never look like a failed write merely because the follow-up read failed. */
@@ -45,13 +48,21 @@ internal class SharedPreferencesPendingTransactionIndex(private val preferences:
 
 class BooksModel(app: Application) : AndroidViewModel(app) {
     private val store = TokenStore(app)
+    private val initialAuthSnapshot = ApiAuthSnapshot(store.read(), 0L)
+    private val authSnapshot = AtomicReference(initialAuthSnapshot)
     private val diagnostics=PerformanceDiagnostics(app)
     private val preferences = app.getSharedPreferences("family-books-preferences-v1", 0)
     private val originScope = MessageDigest.getInstance("SHA-256").digest(BuildConfig.API_BASE_URL.trimEnd('/').toByteArray()).joinToString(""){ "%02x".format(it) }
     private val pendingTransactionIndex = SharedPreferencesPendingTransactionIndex(app.getSharedPreferences("pending-transaction-index-$originScope",0))
     private val criticalDataCache=CriticalDataCache(app,originScope)
-    var token by mutableStateOf(store.read()); private set
-    val api = BooksApi(BuildConfig.API_BASE_URL, onTiming={ name,duration -> diagnostics.record("api.$name",duration) }) { token }
+    var token by mutableStateOf(initialAuthSnapshot.token); private set
+    private val authGeneration get() = authSnapshot.get().generation
+    val api = BooksApi(
+        BuildConfig.API_BASE_URL,
+        onTiming = { name, duration -> diagnostics.record("api.$name", duration) },
+        authSnapshotProvider = { authSnapshot.get() },
+        tokenProvider = { authSnapshot.get().token },
+    )
     var busy by mutableStateOf(false); private set
     var error by mutableStateOf(""); private set
     var notice by mutableStateOf(""); private set
@@ -105,7 +116,23 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     var tags by mutableStateOf<List<JSONObject>>(emptyList()); private set
     var tagGroups by mutableStateOf<List<JSONObject>>(emptyList()); private set
     var transactions by mutableStateOf<List<JSONObject>>(emptyList()); private set
-    var hasMoreTransactions by mutableStateOf(false); private set
+    internal var ledgerNextCursor by mutableStateOf<Long?>(null); private set
+    val hasMoreTransactions get() = ledgerNextCursor != null
+    var ledgerAppending by mutableStateOf(false); private set
+    var ledgerAppendFailed by mutableStateOf(false); private set
+    internal val ledgerAppendLabel get() = when {
+        ledgerAppending -> "加载中…"
+        ledgerAppendFailed -> "加载失败，重试"
+        else -> "加载更多"
+    }
+    private var sessionRefreshing by mutableStateOf(false)
+    private var ledgerSnapshotReads by mutableIntStateOf(0)
+    internal val canAppendLedger get() = token != null && hasMoreTransactions && !busy &&
+        !sessionRefreshing && !ledgerNeedsRefresh && ledgerSnapshotReads == 0 && !ledgerAppending
+    private var ledgerAppendJob: Job? = null
+    internal var ledgerAppendGeneration by mutableLongStateOf(0L); private set
+    internal var ledgerAppendCompletionCount by mutableIntStateOf(0); private set
+    internal var ledgerSnapshotRevision by mutableLongStateOf(0L); private set
     var family by mutableStateOf(JSONObject()); private set
     var familyItems by mutableStateOf<List<JSONObject>>(emptyList()); private set
     var sessions by mutableStateOf<List<JSONObject>>(emptyList()); private set
@@ -234,6 +261,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         if(localCopyPictures.isEmpty()){copyCacheDirectory?.delete();copyCacheDirectory=null}
     }
     fun deleteTransaction(id:String,done:()->Unit={})=act {
+        cancelLedgerAppend()
         val alreadyAbsent=deleteTransactionOrAlreadyAbsent(api,id);done();notice=if(alreadyAbsent)"这笔记录已不存在" else "已删除";invalidateSearchCache();scheduleBackgroundRefresh()
     }
     var browserUrl by mutableStateOf<String?>(null)
@@ -246,10 +274,17 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     private var foregroundOperations = 0
     private var backgroundRefreshJob:Job?=null
     private var oidcLink = false
-    private var page = 1
     private var familyCursor = ""
     private var refreshAt = 0L
     private val protectedFlow = TokenStore(app, "native-pkce", "native-flow")
+    private fun isCurrentSessionExpiry(error: ApiFailure) =
+        error.isCurrentSessionExpiry(authGeneration)
+    private fun expireSession(error: ApiFailure): Boolean {
+        if (!isCurrentSessionExpiry(error)) return false
+        localLogout(false)
+        this.error = error.message ?: "登录已过期或被撤销，请重新登录"
+        return true
+    }
     init { browserPending=protectedFlow.read()!=null; if (token != null) { restoreCriticalCache();startInitialLoad() } }
 
     private fun restoreCriticalCache(){
@@ -282,8 +317,9 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
             try { block(); done?.invoke() }
             catch (e: CancellationException) { throw e }
             catch (e: ApiFailure) {
-                if (e.sessionExpired) localLogout(false)
-                error = e.message ?: "请求未完成"
+                if (e.sessionExpired) {
+                    expireSession(e)
+                } else error = e.message ?: "请求未完成"
             }
             catch (e: IllegalArgumentException) { error = e.message ?: "请检查输入" }
             catch (_: Exception) { error = "网络暂不可用，请检查连接后重试" }
@@ -298,7 +334,9 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     private suspend fun acceptAuth(result: JSONObject) {
         if (result.optBoolean("need2FA")) { twoFactorToken = result.getString("token"); return }
         val value = result.optString("token"); require(value.isNotBlank()) { "未取得有效会话" }
+        cancelLedgerAppend()
         try { store.write(value) } catch(_:Exception) { runCatching { api.call("/api/logout.json",null,true,value) }; throw IllegalArgumentException("无法安全保存会话，请检查设备安全设置后重试") }
+        authSnapshot.set(ApiAuthSnapshot(value, authGeneration + 1))
         cacheGeneration.incrementAndGet();criticalDataCache.clear();pendingCheckReady=false;token = value;refreshAt=System.currentTimeMillis();preferences.edit().remove("pending_rotated_token_revocation").putLong("last_session_refresh",refreshAt).apply()
         result.optJSONObject("user")?.let { user ->
             nickname = user.optString("nickname").ifBlank { "家人" }
@@ -322,11 +360,15 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         revokePreviousToken()
         val now=System.currentTimeMillis();val persisted=preferences.getLong("last_session_refresh",0L);if(refreshAt==0L)refreshAt=persisted
         if (now - refreshAt < 30 * 60_000) return
+        cancelLedgerAppend()
+        sessionRefreshing = true
+        try {
         val generation = cacheGeneration.get()
         val data = api.refresh()
         if (generation != cacheGeneration.get()) return
         data.optString("newToken").takeIf { it.isNotBlank() }?.let {
-            store.write(it); token = it
+            store.write(it); authSnapshot.set(ApiAuthSnapshot(it, authGeneration + 1)); token = it
+            cancelLedgerAppend()
             data.optString("oldTokenId").takeIf(String::isNotBlank)?.let { old ->
                 preferences.edit().putString("pending_rotated_token_revocation", old).apply()
             }
@@ -337,6 +379,9 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         }
         refreshAt = System.currentTimeMillis();preferences.edit().putLong("last_session_refresh",refreshAt).apply()
         revokePreviousToken()
+        } finally {
+            sessionRefreshing = false
+        }
     }
     private suspend fun loadCriticalData() {
         val criticalStarted=SystemClock.elapsedRealtime()
@@ -381,24 +426,33 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         listed.await() to daily.await()
     }
     private fun publishLedger(scope: LedgerScope, rows: LedgerPage, days: List<JSONObject>) {
+        cancelLedgerAppend()
         publishedLedgerScope = scope
         ledgerMonth = scope.month
         ledgerDay = scope.day
-        page = 1
         transactions = rows.items
-        hasMoreTransactions = rows.hasMore
+        ledgerNextCursor = rows.nextCursor
+        ledgerAppendFailed = false
         dailyAmounts = days
         ledgerRefreshes = ledgerRefreshes - scope
+        ledgerSnapshotRevision++
     }
     private suspend fun refreshLedgerSnapshot() {
         val generation = cacheGeneration.get()
         val scope = visibleLedger
-        if (!tryRefreshSavedData {
-            val (rows, days) = readLedger(scope)
-            if (generation == cacheGeneration.get() && scope == visibleLedger) publishLedger(scope, rows, days)
-        } && generation == cacheGeneration.get()) {
-            val stale = publishedLedgerScope != scope || ledgerRefreshes[scope]?.stale == true
-            ledgerRefreshes = ledgerRefreshes + (scope to LedgerRefresh(stale, failed = true))
+        cancelLedgerAppend()
+        ledgerSnapshotReads++
+        try {
+            if (!tryRefreshSavedData {
+                    val (rows, days) = readLedger(scope)
+                    if (generation == cacheGeneration.get() && scope == visibleLedger) publishLedger(scope, rows, days)
+                } && generation == cacheGeneration.get()
+            ) {
+                val stale = publishedLedgerScope != scope || ledgerRefreshes[scope]?.stale == true
+                ledgerRefreshes = ledgerRefreshes + (scope to LedgerRefresh(stale, failed = true))
+            }
+        } finally {
+            ledgerSnapshotReads--
         }
     }
     private suspend fun refreshWeek() {
@@ -437,7 +491,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         } catch(error:CancellationException) {
             throw error
         } catch(error:Exception) {
-            if(error is ApiFailure && error.sessionExpired) localLogout(false)
+            if (error is ApiFailure && error.sessionExpired) expireSession(error)
             else backgroundRefreshFailed=true
         }
     }
@@ -473,7 +527,8 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiFailure) {
-                    if (e.sessionExpired) localLogout(false) else editorRefreshFailed = true
+                    if (e.sessionExpired) expireSession(e)
+                    else editorRefreshFailed = true
                 } catch (_: Exception) {
                     editorRefreshFailed = true
                 }
@@ -484,7 +539,46 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         if (token == null || busy) return
         refreshWhileEditing(if (cachedEditorShown) EditorRefresh.STARTUP else EditorRefresh.SESSION_AND_CATEGORIES)
     }
-    fun loadMore() = act {if(!hasMoreTransactions)return@act;val result=api.ledgerPage(page+1,ledgerMonth,ledgerDay);hasMoreTransactions=result.hasMore;if(result.items.isNotEmpty()){page++;transactions=(transactions+result.items).distinctBy{it.id()}}}
+    fun loadMore() {
+        if (!canAppendLedger) return
+        val cursor = ledgerNextCursor ?: return
+        val scope = visibleLedger
+        val generation = cacheGeneration.get()
+        val appendGeneration = ++ledgerAppendGeneration
+        ledgerAppending = true
+        ledgerAppendFailed = false
+        ledgerAppendJob = viewModelScope.launch {
+            try {
+                val page = api.ledgerPage(1, scope.month, scope.day, cursor)
+                if (appendGeneration == ledgerAppendGeneration && generation == cacheGeneration.get() &&
+                    scope == visibleLedger && ledgerNextCursor == cursor
+                ) {
+                    check(page.nextCursor == null || page.nextCursor < cursor) { "流水游标未推进" }
+                    val known = transactions.mapTo(HashSet()) { it.id() }
+                    transactions = transactions + page.items.filter { known.add(it.id()) }
+                    ledgerNextCursor = page.nextCursor
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (appendGeneration == ledgerAppendGeneration) {
+                    if (e is ApiFailure && e.sessionExpired) {
+                        expireSession(e)
+                    }
+                    else ledgerAppendFailed = true
+                }
+            } finally {
+                ledgerAppendCompletionCount++
+                if (appendGeneration == ledgerAppendGeneration) ledgerAppending = false
+            }
+        }
+    }
+    private fun cancelLedgerAppend() {
+        ledgerAppendGeneration++
+        ledgerAppendJob?.cancel()
+        ledgerAppendJob = null
+        ledgerAppending = false
+    }
     fun changeLedgerMonth(value: String, day: String? = null) = prioritizeForeground {
         val month = java.time.YearMonth.parse(value)
         if (day != null) require(java.time.YearMonth.from(java.time.LocalDate.parse(day)) == month)
@@ -495,6 +589,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         selectLedger(LedgerScope(ledgerMonth, value))
     }
     private suspend fun selectLedger(scope: LedgerScope) {
+        cancelLedgerAppend()
         val generation = cacheGeneration.get()
         if (!tryRefreshSavedData {
             val (rows, days) = readLedger(scope)
@@ -503,7 +598,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
                 pendingLedgerReads.remove(LedgerRead.ROWS_AND_MONTH)
             }
         } && generation == cacheGeneration.get()) {
-            if (scope != visibleLedger) publishLedger(scope, LedgerPage(emptyList(), false), emptyList())
+            if (scope != visibleLedger) publishLedger(scope, LedgerPage(emptyList(), null), emptyList())
             ledgerRefreshes = ledgerRefreshes + (scope to LedgerRefresh(stale = true, failed = true))
             pendingLedgerReads.remove(LedgerRead.ROWS_AND_MONTH)
         }
@@ -572,7 +667,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
                 try {
                     readLedgerData(task)
                 } catch (e: ApiFailure) {
-                    if (e.sessionExpired) localLogout(false)
+                    if (e.sessionExpired) expireSession(e)
                 }
             }
         }
@@ -634,6 +729,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         }
     }
     private suspend fun submitTransaction(payload: JSONObject, existing: Boolean, keepOpen: Boolean, onSaved: () -> Unit) {
+        cancelLedgerAppend()
         val started=SystemClock.elapsedRealtime()
         val generation = cacheGeneration.get()
         savingTransaction=true
@@ -702,7 +798,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            if (error is ApiFailure && error.sessionExpired) throw error
+            if (error is ApiFailure && isCurrentSessionExpiry(error)) throw error
             return false
         }
     }
@@ -732,6 +828,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     fun confirmTransactionSave(onSaved:()->Unit={}) {
         if (busy) return
         prioritizeForeground {
+            cancelLedgerAppend()
             val generation = cacheGeneration.get()
             val keepOpen=try { transactionSubmission.retry() } catch(error:ApiFailure) { categoryConflict(error) }
             finishTransactionSave(keepOpen, generation, onSaved)
@@ -782,6 +879,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         editorRefreshJob?.cancel()
         backgroundRefreshJob?.cancel()
         pauseLedgerReads()
+        cancelLedgerAppend()
         editorRefreshIntent = null
         preferences.edit().remove("pending_rotated_token_revocation").apply()
         editorRefreshFailed = false
@@ -794,6 +892,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         accountRefreshPending = false
         accountRefreshFailed = false
         categoryRefreshFailed = false
+        authSnapshot.set(ApiAuthSnapshot(null, authGeneration + 1))
         cacheGeneration.incrementAndGet()
         pendingCheckReady=false;categoryReviewRequired=false;categoryReviewReady=false
         entityWrites.detachForLogout();entityReviewOpen=false
@@ -803,7 +902,8 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         tagGroups = emptyList(); transactions = emptyList(); familyItems = emptyList(); family = JSONObject(); sessions = emptyList(); familyMemberId = "0"
         searchCache = null
         fullscreenChart = null
-        hasMoreTransactions=false;dailyAmounts=emptyList();weeklyAmounts=emptyList();ledgerDay=null;newTransactionDay=null;editTransaction = null; showEditor = false; oidcCallbackToken = null; twoFactorToken = null;draftPictures=emptyList();draftPreviews=emptyMap();draftAttachmentProblem=false
+        ledgerNextCursor=null;ledgerAppendFailed=false;dailyAmounts=emptyList();weeklyAmounts=emptyList();ledgerDay=null;newTransactionDay=null;editTransaction = null; showEditor = false; oidcCallbackToken = null; twoFactorToken = null;draftPictures=emptyList();draftPreviews=emptyMap();draftAttachmentProblem=false
+        ledgerSnapshotRevision++
         if (clearFlow) protectedFlow.clear()
     }
     private fun random(): String = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) }, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -861,7 +961,9 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         try { protectedFlow.read()?.let(::JSONObject)?.let { flow -> api.call("/api/native/oauth2/cancel.json", JSONObject().put("flowId", flow.getString("flowId")).put("codeVerifier", flow.getString("verifier")), false) } } finally { protectedFlow.clear(); browserUrl = null; browserPending = false }; notice = "已取消 Pocket ID 登录"
     }
     fun browserFailed() { browserUrl = null; error = "无法打开系统浏览器，请安装可用浏览器后重试" }
-    fun imageFailed(failure: Exception) { if(failure is ApiFailure && failure.sessionExpired) { localLogout(false); error=failure.message.orEmpty() } }
+    fun imageFailed(failure: Exception) {
+        if (failure is ApiFailure && failure.sessionExpired) expireSession(failure)
+    }
     private suspend fun finishTwoFactorInternal(passcode: String) {
         val temporary = twoFactorToken ?: throw IllegalArgumentException("验证码流程已失效，请重新登录")
         val result = api.call("/api/2fa/authorize.json", JSONObject().put("passcode", passcode), true, temporary) as JSONObject
