@@ -61,7 +61,7 @@ internal fun LedgerTransactionRow(
                     Text(description,fontSize=11.sp,lineHeight=15.sp,color=palette.muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
             }
-            Text(amount,fontSize=16.sp,lineHeight=20.sp,color=amountColor)
+            Text(amount,style=ledgerAmountTextStyle(16.sp,20.sp),color=amountColor)
         }
     }
 }

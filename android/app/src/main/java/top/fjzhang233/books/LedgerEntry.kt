@@ -283,7 +283,7 @@ import androidx.compose.ui.focus.onFocusChanged
                         }
                     }
                     BasicTextField(comment,{if(it.length<=255) comment=it},Modifier.weight(1f).testTag("entry-comment").onFocusChanged{memoFocused=it.isFocused},singleLine=true,enabled=!editLocked,textStyle=androidx.compose.ui.text.TextStyle(fontSize=14.sp,color=MaterialTheme.colorScheme.onSurface),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Done),keyboardActions=KeyboardActions(onDone={keyboard?.hide();focus.clearFocus()}),decorationBox={inner->Box{if(comment.isBlank()) Text("点此输入备注...",color=ledgerColors.muted,fontSize=14.sp);inner()}})
-                    Text(amount.ifBlank{"0.0"},Modifier.offset(y=6.dp).testTag("transaction-amount").clickable{keyboard?.hide();focus.clearFocus()}.padding(start=8.dp),fontSize=24.sp,fontFamily=androidx.compose.ui.text.font.FontFamily(android.graphics.Typeface.create("sans-serif-condensed",android.graphics.Typeface.NORMAL)),color=accent,maxLines=1)
+                    Text(amount.ifBlank{"0.0"},Modifier.offset(y=6.dp).testTag("transaction-amount").clickable{keyboard?.hide();focus.clearFocus()}.padding(start=8.dp),style=ledgerAmountTextStyle(24.sp,30.sp),color=accent,maxLines=1)
                     if(currency!="CNY") Text(currency,Modifier.padding(start=5.dp),fontSize=10.sp)
                 }
                 if(!editingMemo){

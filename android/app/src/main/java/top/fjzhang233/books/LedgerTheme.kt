@@ -13,7 +13,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.edit
 import androidx.core.view.WindowCompat
@@ -32,6 +37,16 @@ internal fun LedgerTransactionDivider(modifier: Modifier = Modifier.padding(star
         color = ledgerColors.divider.copy(alpha = 0.45f),
     )
 }
+
+@Composable
+internal fun ledgerAmountTextStyle(fontSize: TextUnit, lineHeight: TextUnit): TextStyle =
+    MaterialTheme.typography.bodyLarge.copy(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Normal,
+        fontSize = fontSize,
+        lineHeight = lineHeight,
+    )
+
 private fun Context.themePreferences()=applicationContext.getSharedPreferences("appearance",Context.MODE_PRIVATE)
 internal fun saveThemeMode(context:Context,mode:ThemeMode):Boolean=runCatching{context.themePreferences().edit{putString("theme",mode.key)}}.isSuccess
 @Composable internal fun rememberThemeMode():ThemeMode{
