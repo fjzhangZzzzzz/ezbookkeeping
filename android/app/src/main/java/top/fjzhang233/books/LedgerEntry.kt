@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.autofill.ContentType
@@ -81,6 +82,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.onFocusChanged
 
+internal enum class AmountTarget { Source, Destination }
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable internal fun TransactionEditor(vm: BooksModel, manageCatalog: (Int) -> Unit) {
     val original = vm.editTransaction
@@ -91,6 +94,29 @@ import androidx.compose.ui.focus.onFocusChanged
     var destinationAmount by rememberSaveable { mutableStateOf(initial?.let { money(it.optString("destinationAmount", it.optString("sourceAmount"))) } ?: "") }
     var account by rememberSaveable { mutableStateOf(initial?.id("sourceAccountId") ?: vm.preferredAccountId()) }
     var destination by rememberSaveable { mutableStateOf(initial?.id("destinationAccountId") ?: "") }
+    fun accountCurrency(id: String, originalKey: String): String? {
+        val current = vm.accounts.firstOrNull { it.id() == id }
+        val snapshot = initial?.takeIf { it.id(originalKey + "Id") == id }?.optJSONObject(originalKey)
+        return current?.optString("currency")?.takeIf { it.isNotBlank() }
+            ?: snapshot?.optString("currency")?.takeIf { it.isNotBlank() }
+    }
+    val sourceCurrency = accountCurrency(account, "sourceAccount")
+    val destinationCurrency = accountCurrency(destination, "destinationAccount")
+    val crossCurrency = type == 4 && sourceCurrency != null && destinationCurrency != null && sourceCurrency != destinationCurrency
+    var target by rememberSaveable { mutableStateOf(AmountTarget.Source) }
+    var invalidTarget by rememberSaveable { mutableStateOf<AmountTarget?>(null) }
+    LaunchedEffect(crossCurrency) {
+        if (!crossCurrency) {
+            target = AmountTarget.Source
+            if (invalidTarget == AmountTarget.Destination) invalidTarget = null
+        }
+    }
+    val activeTarget = if (crossCurrency) target else AmountTarget.Source
+    fun expression(field: AmountTarget) = if (field == AmountTarget.Source) amount else destinationAmount
+    fun updateAmount(value: String) {
+        if (activeTarget == AmountTarget.Source) amount = value else destinationAmount = value
+        if (invalidTarget == activeTarget && runCatching { transactionEntryMinor(value, type) }.isSuccess) invalidTarget = null
+    }
     var category by rememberSaveable { mutableStateOf(initial?.id("categoryId") ?: "") }
     val typeSelections = rememberSaveable(original?.id(), vm.copiedTransaction?.id()) { Bundle() }
     var comment by rememberSaveable { mutableStateOf(initial?.optString("comment") ?: "") }
@@ -159,6 +185,8 @@ import androidx.compose.ui.focus.onFocusChanged
         if (editLocked || value == type) return
         typeSelections.putString("category-$type", category)
         typeSelections.putBoolean("required-$type", requireExplicitCategory)
+        target = AmountTarget.Source
+        if (invalidTarget == AmountTarget.Destination || runCatching { transactionEntryMinor(amount, value) }.isSuccess) invalidTarget = null
         type = value
         category = typeSelections.getString("category-$value").orEmpty()
         requireExplicitCategory = typeSelections.getBoolean("required-$value")
@@ -187,7 +215,7 @@ import androidx.compose.ui.focus.onFocusChanged
         }
     }
     fun close() { vm.closeTransaction() }
-    fun saved(){amount="";destinationAmount="";comment="";selectedTags=emptyList();requestId=UUID.randomUUID().toString();localError=""}
+    fun saved(){target=AmountTarget.Source;invalidTarget=null;amount="";destinationAmount="";comment="";selectedTags=emptyList();requestId=UUID.randomUUID().toString();localError=""}
 
     fun save(again:Boolean) {
         runCatching {
@@ -195,14 +223,25 @@ import androidx.compose.ui.focus.onFocusChanged
             require(!vm.categoryReviewRequired) { "请先重新确认分类" }
             require(changedCategoryDescription.isBlank() && (observedCategoryId!=category || observedCategoryDescription.isBlank() || currentDescription==observedCategoryDescription)) { "请先确认更新后的分类" }
             require(account.isNotBlank() && category.isNotBlank() && (keepOriginalCategory || leaves.any { it.id()==category })) { "请选择账户和分类" }
-            if(type==4) require(destination.isNotBlank()&&destination!=account) { "请选择不同的转入账户" }
+            if(type==4) require(destination.isNotBlank() && destination != "0" && destination != account) { "请选择不同的转入账户" }
+            if (type == 4) require(sourceCurrency != null && destinationCurrency != null) { "请重新确认转账账户的币种" }
+            val (sourceMinor, destinationMinor) = entryAmounts(type, amount, destinationAmount.takeIf { crossCurrency })
             val time=LocalDateTime.parse(whenText,DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond()
-            JSONObject().put("type",type).put("categoryId",category).put("time",time).put("utcOffset",480).put("sourceAccountId",account).put("sourceAmount",entryMinor(amount,type)).put("destinationAccountId",if(type==4) destination else "0").put("destinationAmount",if(type==4) entryMinor(destinationAmount) else 0).put("hideAmount",initial?.optBoolean("hideAmount")?:false).put("tagIds",JSONArray(selectedTags)).put("pictureIds",JSONArray(pictures)).put("comment",comment).also { vm.categoryRevision?.let { revision -> it.put("expectedCategoryRevision",revision) }; if(original!=null) it.put("id",original.id()) else it.put("clientSessionId",requestId) }
+            JSONObject().put("type",type).put("categoryId",category).put("time",time).put("utcOffset",480).put("sourceAccountId",account).put("sourceAmount",sourceMinor).put("destinationAccountId",if(type==4) destination else "0").put("destinationAmount",destinationMinor).put("hideAmount",initial?.optBoolean("hideAmount")?:false).put("tagIds",JSONArray(selectedTags)).put("pictureIds",JSONArray(pictures)).put("comment",comment).also { vm.categoryRevision?.let { revision -> it.put("expectedCategoryRevision",revision) }; if(original!=null) it.put("id",original.id()) else it.put("clientSessionId",requestId) }
         }.onSuccess { payload -> vm.saveTransaction(payload,original!=null,again&&original==null) {
             saved()
-        } }.onFailure { localError=if(it is java.time.DateTimeException) "请选择有效日期时间" else it.message?:"请检查输入" }
+        } }.onFailure { failure ->
+            when (failure) {
+                is InvalidEntryAmount -> {
+                    target = failure.field
+                    invalidTarget = failure.field
+                }
+                is java.time.DateTimeException -> localError = "请选择有效日期时间"
+                else -> localError = failure.message ?: "请检查输入"
+            }
+        }
     }
-    val currency=vm.accounts.firstOrNull { it.id()==account }?.optString("currency")?:"CNY"
+    val currency = sourceCurrency ?: "CNY"
     val usable=!editLocked&&!vm.draftAttachmentProblem&&(original==null||original.optBoolean("editable",true))
         val keyboard=androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
         val focus=androidx.compose.ui.platform.LocalFocusManager.current
@@ -236,10 +275,9 @@ import androidx.compose.ui.focus.onFocusChanged
 
                 if(type!=4) {
                     if (requireExplicitCategory) Text("所选分类不可用，请选择新的分类", Modifier.padding(horizontal=16.dp, vertical=8.dp).testTag("entry-copy-category-required"), style=MaterialTheme.typography.bodySmall)
-                    if (keepOriginalCategory && leaves.none { it.id()==category }) {
-                        val name = vm.categories.firstOrNull { it.id()==category }?.optString("name")?.takeIf { it.isNotBlank() } ?: original?.optJSONObject("category")?.optString("name")?.takeIf { it.isNotBlank() } ?: "原分类"
-                        Text("${name}（已隐藏；保存时保留）", Modifier.padding(horizontal=16.dp, vertical=8.dp).testTag("entry-hidden-original-category"), style=MaterialTheme.typography.bodySmall)
-                    }
+                    val preservedCategoryName = if (keepOriginalCategory && leaves.none { it.id() == category }) {
+                        original?.optJSONObject("category")?.optString("name")?.takeIf { it.isNotBlank() } ?: "原分类"
+                    } else null
                     Box(Modifier.weight(1f).fillMaxWidth().then(categorySwipe).testTag("entry-categories")) {
                         EntryCategoryPicker(
                             categories = vm.categories,
@@ -247,11 +285,12 @@ import androidx.compose.ui.focus.onFocusChanged
                             selectedId = category,
                             enabled = !editLocked,
                             onSelect = ::selectCategory,
+                            preservedCategoryName = preservedCategoryName,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                 } else {
-                    Column(Modifier.weight(1f).fillMaxWidth().then(categorySwipe).padding(20.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
+                    Column(Modifier.weight(1f).fillMaxWidth().then(categorySwipe).verticalScroll(rememberScrollState()).padding(20.dp),verticalArrangement=Arrangement.spacedBy(16.dp)) {
                         Text("账户间转账",style=MaterialTheme.typography.titleLarge)
                         if (keepOriginalCategory && leaves.none { it.id()==category }) Text("原转账分类（已隐藏；保存时保留）", Modifier.testTag("entry-hidden-original-category"))
                         if (requireExplicitCategory) Text("所选转账分类不可用，请选择新的分类", Modifier.testTag("entry-copy-category-required"))
@@ -271,55 +310,90 @@ import androidx.compose.ui.focus.onFocusChanged
                         EntryAccountRow("转出账户",vm.accounts.firstOrNull{it.id()==account},enabled=!editLocked,onClick={sheet="account"})
                         Icon(Icons.Outlined.South,null,Modifier.align(Alignment.CenterHorizontally))
                         EntryAccountRow("转入账户",vm.accounts.firstOrNull{it.id()==destination},enabled=!editLocked,onClick={sheet="destination"})
-                        if(vm.accounts.firstOrNull{it.id()==destination}?.optString("currency")!=currency) OutlinedTextField(destinationAmount,{destinationAmount=it},label={Text("转入金额（${vm.accounts.firstOrNull{it.id()==destination}?.optString("currency")?:"请选择账户"}）")},singleLine=true,enabled=!editLocked,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal))
-                        else LaunchedEffect(amount) { destinationAmount=amount }
                     }
                 }
                 val accent=if(type==3) ledgerColors.expense else if(type==2) ledgerColors.income else MaterialTheme.colorScheme.primary
-                Row(Modifier.fillMaxWidth().height(56.dp).padding(start=8.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically) {
-                    LedgerControl(Modifier.testTag("entry-tags-open"), enabled = !editLocked, onClick = { sheet = "tags" }) { interactions ->
-                        Box(Modifier.size(32.dp).ledgerControlFeedback(interactions).background(ledgerColors.controlSurface), contentAlignment = Alignment.Center) {
-                            Text("#", fontSize = 20.sp, color = ledgerColors.text)
+                Column(Modifier.fillMaxWidth().background(ledgerColors.background)) {
+                    invalidTarget?.let { field ->
+                        val failure = runCatching { transactionEntryMinor(expression(field), type) }.exceptionOrNull()
+                        if (failure != null) {
+                            val reason = amountErrorMessage(failure)
+                            val prefix = if (!crossCurrency) "" else if (field == AmountTarget.Source) "转出金额：" else "转入金额："
+                            Text(prefix + reason, Modifier.padding(horizontal = 16.dp).semantics {
+                                liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
+                            }, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    BasicTextField(comment,{if(it.length<=255) comment=it},Modifier.weight(1f).testTag("entry-comment").onFocusChanged{memoFocused=it.isFocused},singleLine=true,enabled=!editLocked,textStyle=androidx.compose.ui.text.TextStyle(fontSize=14.sp,color=MaterialTheme.colorScheme.onSurface),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Done),keyboardActions=KeyboardActions(onDone={keyboard?.hide();focus.clearFocus()}),decorationBox={inner->Box{if(comment.isBlank()) Text("点此输入备注...",color=ledgerColors.muted,fontSize=14.sp);inner()}})
-                    Text(amount.ifBlank{"0.0"},Modifier.offset(y=6.dp).testTag("transaction-amount").clickable{keyboard?.hide();focus.clearFocus()}.padding(start=8.dp),style=ledgerAmountTextStyle(24.sp,30.sp),color=accent,maxLines=1)
-                    if(currency!="CNY") Text(currency,Modifier.padding(start=5.dp),fontSize=10.sp)
-                }
-                if(!editingMemo){
-                Row(Modifier.fillMaxWidth().heightIn(min=40.dp).horizontalScroll(rememberScrollState()).padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                    EntryPill(vm.accounts.firstOrNull{it.id()==account}?.optString("name")?:"选择账户","entry-account",enabled=!editLocked){sheet="account"}
-                    EntryPill(if(whenText.take(10)==java.time.LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()) "今天 "+whenText.takeLast(5) else whenText.substring(5),"entry-date",enabled=!editLocked){sheet="date"}
-                    EntryPill(if(pictures.isEmpty()) "图片" else "图片 ${pictures.size}","entry-pictures",!editLocked&&pictures.size<10,"图片附件，${pictures.size}/10"){picker.launch("image/*")}
-                }
-                if(pictures.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    pictures.forEachIndexed { index,id -> InputChip(selected=false,onClick={sheet="pictures"},modifier=Modifier.testTag("entry-attachment-$index"),label={Text("图片 ${index+1}")},trailingIcon={IconButton(onClick={vm.removeDraftPicture(id)},enabled=!editLocked,modifier=Modifier.size(24.dp)){Icon(Icons.Outlined.Close,"移除图片 ${index+1}",Modifier.size(16.dp))}}) }
-                }
-                if(vm.draftAttachmentProblem) { Text(if(vm.busy) "正在上传图片…" else "图片上传未完成，请重选或取消后保存",Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.error);if(!editLocked) TextButton(onClick={vm.draftAttachmentProblem=false}){Text("取消本次失败附件")} }
-                val keys=listOf(listOf("1","2","3","⌫"),listOf("4","5","6","−"),listOf("7","8","9","+"),listOf("再记","0",".","保存"))
-                val keyboardBed = if (ledgerColors.dark) ledgerColors.background else Color.Transparent
-                Column(Modifier.fillMaxWidth().background(keyboardBed).padding(start=8.dp,end=8.dp,top=0.dp,bottom=4.dp)) { keys.forEach { row -> Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) { row.forEach { key ->
-                    val saveKey=key=="保存"||key=="再记"
-                    val enabled=if(saveKey) usable&&(key!="再记"||original==null) else !editLocked
-                    LedgerControl(
-                        Modifier.weight(1f).height(52.dp).testTag("entry-key-$key"), enabled = enabled,
-                        onClick = { keyFeedback(); when(key){"保存"->save(false);"再记"->save(true);else->{amount=entryKey(amount,key);localError=""}} },
-                        onLongClick = if (key == "⌫") ({ keyFeedback(); amount=""; localError="" }) else null,
-                        onLongClickLabel = if (key == "⌫") "清空金额" else null,
-                    ) { interactions ->
-                        Box(
-                            Modifier.fillMaxWidth().height(43.dp)
-                                .ledgerControlFeedback(interactions, RoundedCornerShape(8.dp))
-                                .background(if (key == "保存") accent else ledgerColors.controlSurface),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (key == "⌫") Icon(Icons.Outlined.Backspace, "删除", Modifier.size(20.dp), tint = ledgerColors.text)
-                            else Text(key, Modifier.offset(y = (-1).dp), fontSize = if (saveKey) 14.sp else 20.sp,
-                                color = if (key == "保存") ledgerColors.onAccent else ledgerColors.text)
+                    if (crossCurrency) {
+                        Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AmountTarget.entries.forEach { field ->
+                                val isSource = field == AmountTarget.Source
+                                val label = if (isSource) "转出金额 · $sourceCurrency" else "转入金额 · $destinationCurrency"
+                                val active = field == activeTarget
+                                LedgerControl(Modifier.weight(1f), selected = active, enabled = !editLocked, onClick = {
+                                    target = field
+                                    focus.clearFocus()
+                                    keyboard?.hide()
+                                }) { interactions ->
+                                    Column(Modifier.fillMaxWidth().ledgerControlFeedback(interactions, RoundedCornerShape(8.dp))
+                                        .background(if (active) ledgerColors.selection else ledgerColors.surface).padding(horizontal = 10.dp, vertical = 4.dp)) {
+                                        Text(label, style = MaterialTheme.typography.labelMedium, color = if (active) accent else ledgerColors.muted)
+                                        EntryAmount(expression(field), if (isSource) "transaction-amount" else "destination-amount", if (active) accent else ledgerColors.text)
+                                    }
+                                }
+                            }
                         }
                     }
-                } } } }
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val maxAmountWidth = maxWidth * 0.58f
+                        Row(Modifier.fillMaxWidth().heightIn(min=56.dp).padding(start=8.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                            LedgerControl(Modifier.testTag("entry-tags-open"), enabled = !editLocked, onClick = { sheet = "tags" }) { interactions ->
+                                Box(Modifier.size(32.dp).ledgerControlFeedback(interactions).background(ledgerColors.surface), contentAlignment = Alignment.Center) {
+                                    Text("#", fontSize = 20.sp, color = ledgerColors.text)
+                                }
+                            }
+                            BasicTextField(comment,{if(it.length<=255) comment=it},Modifier.weight(1f).testTag("entry-comment").onFocusChanged{memoFocused=it.isFocused},singleLine=true,enabled=!editLocked,textStyle=androidx.compose.ui.text.TextStyle(fontSize=14.sp,color=MaterialTheme.colorScheme.onSurface),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Done),keyboardActions=KeyboardActions(onDone={keyboard?.hide();focus.clearFocus()}),decorationBox={inner->Box{if(comment.isBlank()) Text("点此输入备注...",color=ledgerColors.muted,fontSize=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis);inner()}})
+                            if (!crossCurrency) {
+                                EntryAmount(amount, "transaction-amount", accent, Modifier.widthIn(max = maxAmountWidth)
+                                    .offset(y = 6.dp).clickable { keyboard?.hide(); focus.clearFocus() }.padding(start = 8.dp))
+                                if (currency != "CNY") Text(currency, Modifier.padding(start = 5.dp), fontSize = 10.sp)
+                            }
+                        }
+                    }
+                    if(!editingMemo){
+                        Row(Modifier.fillMaxWidth().heightIn(min=40.dp).horizontalScroll(rememberScrollState()).padding(horizontal=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
+                            EntryPill(vm.accounts.firstOrNull{it.id()==account}?.optString("name")?:"选择账户","entry-account",enabled=!editLocked){sheet="account"}
+                            EntryPill(if(whenText.take(10)==java.time.LocalDate.now(ZoneId.of("Asia/Shanghai")).toString()) "今天 "+whenText.takeLast(5) else whenText.substring(5),"entry-date",enabled=!editLocked){sheet="date"}
+                            EntryPill(if(pictures.isEmpty()) "图片" else "图片 ${pictures.size}","entry-pictures",!editLocked&&pictures.size<10,"图片附件，${pictures.size}/10"){picker.launch("image/*")}
+                        }
+                        if(pictures.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                            pictures.forEachIndexed { index,id -> InputChip(selected=false,onClick={sheet="pictures"},modifier=Modifier.testTag("entry-attachment-$index"),label={Text("图片 ${index+1}")},trailingIcon={IconButton(onClick={vm.removeDraftPicture(id)},enabled=!editLocked,modifier=Modifier.size(24.dp)){Icon(Icons.Outlined.Close,"移除图片 ${index+1}",Modifier.size(16.dp))}}) }
+                        }
+                        if(vm.draftAttachmentProblem) { Text(if(vm.busy) "正在上传图片…" else "图片上传未完成，请重选或取消后保存",Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.error);if(!editLocked) TextButton(onClick={vm.draftAttachmentProblem=false}){Text("取消本次失败附件")} }
+                        val keys=listOf(listOf("1","2","3","⌫"),listOf("4","5","6","−"),listOf("7","8","9","+"),listOf("再记","0",".","保存"))
+                        Column(Modifier.fillMaxWidth().padding(start=8.dp,end=8.dp,top=0.dp,bottom=4.dp)) { keys.forEach { row -> Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) { row.forEach { key ->
+                            val saveKey=key=="保存"||key=="再记"
+                            val enabled=if(saveKey) usable&&(key!="再记"||original==null) else !editLocked
+                            LedgerControl(
+                                Modifier.weight(1f).height(52.dp).testTag("entry-key-$key"), enabled = enabled,
+                                onClick = { keyFeedback(); when(key){"保存"->save(false);"再记"->save(true);else->{updateAmount(entryKey(expression(activeTarget),key));localError=""}} },
+                                onLongClick = if (key == "⌫") ({ keyFeedback(); updateAmount(""); localError="" }) else null,
+                                onLongClickLabel = if (key == "⌫") "清空金额" else null,
+                            ) { interactions ->
+                                Box(
+                                    Modifier.fillMaxWidth().height(43.dp)
+                                        .ledgerControlFeedback(interactions, RoundedCornerShape(8.dp))
+                                        .background(if (key == "保存") accent else ledgerColors.surface),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (key == "⌫") Icon(Icons.Outlined.Backspace, "删除", Modifier.size(20.dp), tint = ledgerColors.text)
+                                    else Text(key, Modifier.offset(y = (-1).dp), fontSize = if (saveKey) 14.sp else 20.sp,
+                                        color = if (key == "保存") ledgerColors.onAccent else ledgerColors.text)
+                                }
+                            }
+                        } } } }
 
+                    }
                 }
             }
             SnackbarHost(feedback,Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom=72.dp))
@@ -343,7 +417,16 @@ import androidx.compose.ui.focus.onFocusChanged
                     destination = pickingDestination,
                     dismiss = { sheet = "" },
                     choose = { id ->
-                        if (pickingDestination) destination = id else account = id
+                        if (pickingDestination && id != destination) {
+                            if (accountCurrency(id, "destinationAccount") != destinationCurrency) destinationAmount = ""
+                            destination = id
+                        } else if (!pickingDestination && id != account) {
+                            account = id
+                            if (account == destination) {
+                                destination = ""
+                                destinationAmount = ""
+                            }
+                        }
                         sheet = ""
                     },
                     create = { accountAssetPicker = true },
@@ -385,10 +468,17 @@ internal fun draftThumbnail(bytes:ByteArray):ByteArray {
     val bitmap by produceState<android.graphics.Bitmap?>(null,bytes){value=withContext(Dispatchers.IO){BitmapFactory.decodeByteArray(bytes,0,bytes.size)}}
     bitmap?.let{Image(it.asImageBitmap(),"新上传图片预览",Modifier.fillMaxWidth().heightIn(min=100.dp,max=280.dp))}?:Text("正在加载图片…")
 }
+@Composable private fun EntryAmount(value: String, tag: String, color: Color, modifier: Modifier = Modifier) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(value) { scroll.scrollTo(0) }
+    Text(value.ifBlank { "0.0" }, modifier.testTag(tag).horizontalScroll(scroll, reverseScrolling = true),
+        style = ledgerAmountTextStyle(24.sp, 30.sp), color = color, maxLines = 1, softWrap = false)
+}
+
 @Composable private fun EntryAccountRow(label:String,item:JSONObject?,enabled:Boolean=true,onClick:()->Unit) { ListItem(headlineContent={Text(item?.optString("name")?:"请选择")},supportingContent={Text(label)},leadingContent={Icon(Icons.Outlined.AccountBalanceWallet,null)},trailingContent={Text(item?.optString("currency")?:"")},modifier=Modifier.clickable(enabled=enabled,onClick=onClick)) }
 @Composable private fun EntryPill(label:String,tag:String,enabled:Boolean=true,description:String=label,action:()->Unit) {
     LedgerControl(Modifier.testTag(tag).semantics { contentDescription = description }, enabled = enabled, onClick = action) { interactions ->
-        Box(Modifier.heightIn(min = 32.dp).ledgerControlFeedback(interactions).background(ledgerColors.controlSurface)
+        Box(Modifier.heightIn(min = 32.dp).ledgerControlFeedback(interactions).background(ledgerColors.surface)
             .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
             Text(label, fontSize = 14.sp, color = ledgerColors.text)
         }
@@ -478,6 +568,36 @@ private fun entryTotal(value:String):java.math.BigDecimal {
     require(Regex("[+−]?[0-9]+(?:\\.[0-9]{0,2})?(?:[+−][0-9]+(?:\\.[0-9]{0,2})?)*").matches(normalized)){"请输入有效金额，最多两位小数"}
     return Regex("[+−]?[0-9]+(?:\\.[0-9]{0,2})?").findAll(normalized).fold(java.math.BigDecimal.ZERO){sum,part->sum.add(java.math.BigDecimal(part.value.replace('−','-')))}
 }
+internal data class EntryAmounts(val source: Long, val destination: Long)
+internal class InvalidEntryAmount(val field: AmountTarget, cause: RuntimeException) : IllegalArgumentException(amountErrorMessage(cause), cause)
+
+private fun amountErrorMessage(failure: Throwable): String =
+    if (failure is ArithmeticException) "金额超出范围" else failure.message ?: "请检查金额"
+
+internal fun entryAmounts(type: Int, source: String, foreignDestination: String?): EntryAmounts {
+    fun parse(value: String, field: AmountTarget): Long = try {
+        transactionEntryMinor(value, type)
+    } catch (failure: IllegalArgumentException) {
+        throw InvalidEntryAmount(field, failure)
+    } catch (failure: ArithmeticException) {
+        throw InvalidEntryAmount(field, failure)
+    }
+
+    val sourceMinor = parse(source, AmountTarget.Source)
+    val destinationMinor = when {
+        type != 4 -> 0L
+        foreignDestination == null -> sourceMinor
+        else -> parse(foreignDestination, AmountTarget.Destination)
+    }
+    return EntryAmounts(sourceMinor, destinationMinor)
+}
+
+// Matches MinimumTransactionAmount and MaximumTransactionAmount in pkg/models/transaction.go.
+private const val MAX_TRANSACTION_MINOR = 999_999_999_999_999L
+
+private fun transactionEntryMinor(value: String, type: Int): Long =
+    entryMinor(value, type).also { require(it in -MAX_TRANSACTION_MINOR..MAX_TRANSACTION_MINOR) { "金额超出范围" } }
+
 internal fun entryMinor(value:String,type:Int=4):Long {
     require(value.isNotBlank()&&value.last()!='+'&&value.last()!='−'&&value.last()!='-'){"请输入完整金额"}
     return entryTotal(value).movePointRight(2).longValueExact().also{minor->

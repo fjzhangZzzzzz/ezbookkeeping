@@ -198,6 +198,11 @@ class LedgerSaveFeedbackTest {
                     compose.waitUntil(15_000) {
                         compose.onAllNodesWithTag("entry-key-1").fetchSemanticsNodes().isNotEmpty()
                     }
+                    compose.onNodeWithTag("entry-key-保存").performClick()
+                    compose.onNodeWithText("请输入完整金额").assertIsDisplayed()
+                    compose.onNodeWithTag("entry-account").performClick()
+                    compose.onNodeWithTag("entry-account-1").performClick()
+                    compose.onNodeWithText("请输入完整金额").assertIsDisplayed()
                     for (key in listOf("1", ".", "2", "3", "保存")) {
                         compose.onNodeWithTag("entry-key-$key").performClick()
                     }

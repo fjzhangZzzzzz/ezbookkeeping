@@ -42,6 +42,35 @@ class EntryCalculatorTest {
         for(value in listOf("","1+","1−","1++2","1..2","1e2","1+0.001","NaN"))assertThrows(IllegalArgumentException::class.java){entryMinor(value)}
         assertEquals("1+0..2",entryKey("1+0..2","+"))
     }
+    @Test fun sameCurrencyTransfersUseTheFinalSourceAmountAndForeignTransfersKeepBothValues() {
+        assertEquals(EntryAmounts(305, 305), entryAmounts(4, "3+0.05", null))
+        assertEquals(EntryAmounts(7230, 1050), entryAmounts(4, "72.30", "10.50"))
+        assertEquals(EntryAmounts(-100, 0), entryAmounts(3, "1−2", null))
+    }
+
+    @Test fun submittedAmountsMatchTheServerRangeIncludingRefunds() {
+        val max = 999_999_999_999_999L
+        assertEquals(EntryAmounts(max, max), entryAmounts(4, "9999999999999.99", "9999999999999.99"))
+        assertEquals(-max, entryAmounts(3, "−9999999999999.99", null).source)
+        assertEquals(AmountTarget.Source, assertThrows(InvalidEntryAmount::class.java) {
+            entryAmounts(3, "−10000000000000", null)
+        }.field)
+        assertEquals(AmountTarget.Destination, assertThrows(InvalidEntryAmount::class.java) {
+            entryAmounts(4, "1", "10000000000000")
+        }.field)
+    }
+
+    @Test fun invalidAmountsIdentifyWhichKeypadTargetNeedsCorrection() {
+        for (value in listOf("", "1+", "0", "92233720368547758.08")) {
+            assertEquals(AmountTarget.Source, assertThrows(InvalidEntryAmount::class.java) {
+                entryAmounts(4, value, "1")
+            }.field)
+            assertEquals(AmountTarget.Destination, assertThrows(InvalidEntryAmount::class.java) {
+                entryAmounts(4, "1", value)
+            }.field)
+        }
+    }
+
     @Test fun transferAmountsAreCapturedIndependentlyAndPersistExactlyAcrossRetry()=runBlocking{
         class Memory:TransactionRequestStorage{var saved:String?=null;override fun read()=saved;override fun write(value:String){saved=value};override fun clear(){saved=null}}
         val memory=Memory();val sent=mutableListOf<String>();var fail=true
