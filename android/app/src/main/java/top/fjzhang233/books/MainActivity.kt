@@ -229,7 +229,9 @@ private val drawerSlide = tween<Float>(durationMillis = 240, easing = CubicBezie
                 }
                 entry<EntryPage> {
                     LedgerWindowAppearance()
-                    if (authenticated && vm.showEditor) TransactionEditor(vm) { push(EntryCatalogPage(it)) }
+                    if (authenticated && vm.showEditor) androidx.compose.runtime.key(vm.editorRevision) {
+                        TransactionEditor(vm) { push(EntryCatalogPage(it)) }
+                    }
                 }
                 entry<EntryCatalogPage>(metadata = fullScreenDialog) { page ->
                     LedgerWindowAppearance()

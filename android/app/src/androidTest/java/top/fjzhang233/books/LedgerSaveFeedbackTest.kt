@@ -164,7 +164,13 @@ class LedgerSaveFeedbackTest {
                             writes.incrementAndGet()
                             releaseLedgerRead.countDown()
                             JSONObject(request.body.readUtf8()).put("sourceAccount", account)
-                                .put("category", category).also(saved::set)
+                                .put("category", category).put("editable", true)
+                                .put("comment", "另一台设备更新的备注").also(saved::set)
+                            return MockResponse().setResponseCode(500).setBody("""{"success":false}""")
+                        }
+                        "/api/v1/transactions/get.json" -> {
+                            check(request.method == "GET" && request.requestUrl?.queryParameter("with_pictures") == "true")
+                            requireNotNull(saved.get()).also { check(request.requestUrl?.queryParameter("id") == it.id()) }
                         }
                         "/api/logout.json" -> true
                         else -> return MockResponse().setResponseCode(404).setBody("""{"success":false}""")
@@ -292,6 +298,14 @@ class LedgerSaveFeedbackTest {
                             .put("time", BooksApi.dayBounds(nextDate.toString()).first)
                             .put("sourceAmount", 345), existing = true)
                     }
+                    compose.waitUntil(10_000) { !model.busy && model.showTransactionConfirmation }
+                    compose.onNodeWithText("核对线上账单").performClick()
+                    compose.waitUntil(10_000) { !model.busy && model.editReview != null }
+                    compose.onNodeWithText("线上账单与本次修改有差异：备注").assertIsDisplayed()
+                    compose.onNodeWithText("按线上版本编辑").performClick()
+                    compose.waitUntil(10_000) { !model.busy && model.editTransaction?.optString("comment") == "另一台设备更新的备注" }
+                    compose.onNodeWithText("另一台设备更新的备注").assertIsDisplayed()
+                    compose.onNodeWithContentDescription("取消记账").performClick()
                     compose.waitUntil(8_000) {
                         !model.busy && !model.showEditor && !model.ledgerNeedsRefresh &&
                             model.weeklyAmounts.singleOrNull()?.optString("date") == nextDate.toString() &&

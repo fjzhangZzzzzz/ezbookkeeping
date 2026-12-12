@@ -166,13 +166,22 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     private var newlyUploadedPictures=emptySet<String>()
     private val transactionSubmission=TransactionSubmission(
         BuildConfig.API_BASE_URL.trimEnd('/'),
-        identify={coroutineScope{val own=async(Dispatchers.IO){api.accounts()};val family=async(Dispatchers.IO){api.family(BooksApi.month()).array("accounts")};submissionIdentity(own.await(),family.await())}},
+        identify={coroutineScope {
+            val own = async(Dispatchers.IO) { api.accounts() }
+            val family = async(Dispatchers.IO) { api.family(BooksApi.month()).array("accounts") }
+            val accounts = own.await()
+            if (accounts.isEmpty()) {
+                val records=(api.call("/api/v1/tokens/list.json") as JSONArray).objects()
+                SubmissionIdentity(entityAuthenticatedUid(records, accounts, emptyList()), emptySet())
+            } else submissionIdentity(accounts, family.await())
+        }},
         storage={uid->
             val scope=MessageDigest.getInstance("SHA-256").digest((BuildConfig.API_BASE_URL.trimEnd('/')+"\n"+uid).toByteArray()).joinToString(""){"%02x".format(it)}
             val encrypted=TokenStore(app,"pending-transaction-$scope","pending-transaction-$scope")
             object:TransactionRequestStorage{override fun read()=encrypted.readChecked();override fun write(value:String)=encrypted.write(value);override fun clear()=encrypted.clearChecked()}
         },
         send={path,body->api.call(path,body)},
+        readTransaction={id->api.transaction(id)},
         pendingIndex=pendingTransactionIndex,
         onTiming={name,duration->diagnostics.record("transaction.$name",duration)}
     )
@@ -199,6 +208,8 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     var restoredTransaction by mutableStateOf<JSONObject?>(null);private set
     private var pendingCheckReady=false
     val transactionConfirmation:JSONObject? get()=transactionSubmission.confirmationView()
+    internal val editReview get() = transactionSubmission.editReview
+    internal var editorRevision by mutableIntStateOf(0); private set
     val transactionNeedsConfirmation:Boolean get()=transactionSubmission.needsConfirmation
     private var savingTransaction by mutableStateOf(false)
     // The persisted request locks the draft before sending. Review is only needed after that attempt ends.
@@ -316,6 +327,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
             busy = true
             try { block(); done?.invoke() }
             catch (e: CancellationException) { throw e }
+            catch (_: EditReview) { /* Displayed by the pending transaction dialog. */ }
             catch (e: ApiFailure) {
                 if (e.sessionExpired) {
                     expireSession(e)
@@ -393,7 +405,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         accountRefreshPending = false
         categoryRefreshFailed = false
         diagnostics.record("startup.critical_data",SystemClock.elapsedRealtime()-criticalStarted)
-        if(accounts.isNotEmpty() && !showEditor && !transactionNeedsConfirmation && transactionSubmission.hasPendingCandidate()){
+        if(!showEditor && !transactionNeedsConfirmation && transactionSubmission.hasPendingCandidate()){
             transactionSubmission.restore()?.let{verified->restoredTransaction=verified;draftPictures=verified.optJSONArray("pictureIds")?.let{ids->(0 until ids.length()).map{ids.getString(it)}}.orEmpty();showEditor=true}
         }
         cachedEditorShown=false
@@ -680,6 +692,7 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         generation: Long,
         onSaved: () -> Unit,
         previousDateUnknown: Boolean = false,
+        reopenLatest: Boolean = false,
     ) {
         val acknowledged = transactionSubmission.takeAcknowledgedTransaction()?.row
         if (generation != cacheGeneration.get()) return
@@ -700,6 +713,12 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
         accountRefreshFailed = false
         if (acknowledged != null) transactions = mergeAcknowledgedLedgerRow(transactions, acknowledged, ledgerMonth, ledgerDay)
         showEditor=keepOpen;editTransaction=null;val copied=copiedTransaction;clearTransactionDraft();if(keepOpen)copiedTransaction=copied
+        if (reopenLatest && acknowledged?.optBoolean("editable") == true && acknowledged.optInt("type") != 1) {
+            editTransaction = acknowledged
+            draftPictures = acknowledged.array("pictures").map { it.id("pictureId") }
+            editorRevision++
+            showEditor = true
+        }
         onSaved();invalidateSearchCache()
         if (visibleLedger in affectedScopes) scheduleLedgerReads(LedgerRead.ROWS_AND_MONTH)
         if (affectsWeek) scheduleLedgerReads(LedgerRead.WEEK)
@@ -825,13 +844,14 @@ class BooksModel(app: Application) : AndroidViewModel(app) {
     fun refreshTransactionConfirmation()=act {
         transactionSubmission.restore()?.let{verified->restoredTransaction=verified;draftPictures=verified.optJSONArray("pictureIds")?.let{ids->(0 until ids.length()).map{ids.getString(it)}}.orEmpty();showEditor=true}
     }
-    fun confirmTransactionSave(onSaved:()->Unit={}) {
+    fun confirmTransactionSave(acceptLatest:Boolean=false, reopenLatest:Boolean=false, onSaved:()->Unit={}) {
         if (busy) return
         prioritizeForeground {
             cancelLedgerAppend()
             val generation = cacheGeneration.get()
-            val keepOpen=try { transactionSubmission.retry() } catch(error:ApiFailure) { categoryConflict(error) }
-            finishTransactionSave(keepOpen, generation, onSaved)
+            val recoveringEdit = transactionConfirmation?.has("id") == true
+            val keepOpen=try { transactionSubmission.retry(acceptLatest) } catch(error:ApiFailure) { categoryConflict(error) }
+            finishTransactionSave(keepOpen, generation, onSaved, previousDateUnknown = recoveringEdit, reopenLatest = reopenLatest)
         }
     }
     fun saveEntity(path: String, payload: JSONObject, done: () -> Unit) {

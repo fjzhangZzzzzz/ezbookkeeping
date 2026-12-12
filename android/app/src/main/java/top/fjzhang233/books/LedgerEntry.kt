@@ -82,6 +82,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.onFocusChanged
 
+internal fun JSONObject.preserveOriginalEditFields(original: JSONObject) {
+    put("id", original.getString("id"))
+    val timestamp = original.getLong("time")
+    if (timestamp / 60 == getLong("time") / 60) {
+        put("time", timestamp)
+        put("utcOffset", original.getInt("utcOffset"))
+    }
+    original.optJSONObject("geoLocation")?.let { put("geoLocation", it) }
+}
+
 internal enum class AmountTarget { Source, Destination }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -227,7 +237,7 @@ internal enum class AmountTarget { Source, Destination }
             if (type == 4) require(sourceCurrency != null && destinationCurrency != null) { "请重新确认转账账户的币种" }
             val (sourceMinor, destinationMinor) = entryAmounts(type, amount, destinationAmount.takeIf { crossCurrency })
             val time=LocalDateTime.parse(whenText,DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond()
-            JSONObject().put("type",type).put("categoryId",category).put("time",time).put("utcOffset",480).put("sourceAccountId",account).put("sourceAmount",sourceMinor).put("destinationAccountId",if(type==4) destination else "0").put("destinationAmount",destinationMinor).put("hideAmount",initial?.optBoolean("hideAmount")?:false).put("tagIds",JSONArray(selectedTags)).put("pictureIds",JSONArray(pictures)).put("comment",comment).also { vm.categoryRevision?.let { revision -> it.put("expectedCategoryRevision",revision) }; if(original!=null) it.put("id",original.id()) else it.put("clientSessionId",requestId) }
+            JSONObject().put("type",type).put("categoryId",category).put("time",time).put("utcOffset",480).put("sourceAccountId",account).put("sourceAmount",sourceMinor).put("destinationAccountId",if(type==4) destination else "0").put("destinationAmount",destinationMinor).put("hideAmount",initial?.optBoolean("hideAmount")?:false).put("tagIds",JSONArray(selectedTags)).put("pictureIds",JSONArray(pictures)).put("comment",comment).also { vm.categoryRevision?.let { revision -> it.put("expectedCategoryRevision",revision) }; if(original!=null) it.preserveOriginalEditFields(original) else it.put("clientSessionId",requestId) }
         }.onSuccess { payload -> vm.saveTransaction(payload,original!=null,again&&original==null) {
             saved()
         } }.onFailure { failure ->
@@ -403,7 +413,8 @@ internal enum class AmountTarget { Source, Destination }
         if(!vm.categoryReviewRequired && changedCategoryDescription.isNotBlank()) AlertDialog(onDismissRequest={},title={Text("分类已更新")},text={Text("所选分类现在为：${changedCategoryDescription.substringAfter("|")}。请确认后继续记账。")},confirmButton={TextButton(onClick={observedCategoryDescription=changedCategoryDescription;changedCategoryDescription=""}){Text("确认")}})
         if(vm.showTransactionConfirmation) PendingTransactionDialog(
             vm.transactionConfirmation,vm.busy,vm.error,
-            refresh={vm.refreshTransactionConfirmation()},confirm={vm.confirmTransactionSave(::saved)}
+            refresh={vm.refreshTransactionConfirmation()},confirm={vm.confirmTransactionSave(onSaved=::saved)},
+            review=vm.editReview, accept={reopen->vm.confirmTransactionSave(true, reopen, ::saved)}
         )
         if(sheet=="account"||sheet=="destination") {
             val pickingDestination=sheet=="destination"

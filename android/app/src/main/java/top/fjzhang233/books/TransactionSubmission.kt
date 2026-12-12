@@ -24,14 +24,24 @@ internal fun submissionIdentity(own:List<JSONObject>,family:List<JSONObject>):Su
     return SubmissionIdentity(owners.distinct().single(),ids.toSet(),own.associate{it.id() to SubmissionAccount(it.optString("name"),it.optString("currency"))})
 }
 
-/** A write is persisted before sending, bound to origin + immutable UID, and replayed unchanged only. */
+internal class EditReview(row: JSONObject?, message: String) : IllegalStateException(message) {
+    val unavailable = row == null
+    val canEdit = row?.optBoolean("editable") == true && row.optInt("type") != 1
+    private val reviewed = row?.let { JSONObject(it.toString()) }
+    fun stillMatches(current: JSONObject) = reviewed != null &&
+        reviewed.optBoolean("editable") == current.optBoolean("editable") &&
+        transactionDifferences(reviewed, current, comparingRows = true).isEmpty()
+}
+
+/** Persist before writing. Recover adds by their session key and edits by reading the original ID. */
 internal class TransactionSubmission(
     private val origin:String,
     private val identify:suspend ()->SubmissionIdentity,
     private val storage:(String)->TransactionRequestStorage,
     private val send:suspend (String,JSONObject)->Any,
     private val pendingIndex:PendingTransactionIndex? = null,
-    private val onTiming:(String,Long)->Unit = {_,_->}
+    private val onTiming:(String,Long)->Unit = {_,_->},
+    private val readTransaction:suspend (String)->JSONObject = { error("缺少账单读取接口") }
 ){
     private data class Request(val uid:String,val path:String,val json:String,val keepOpen:Boolean)
     private var request:Request?=null
@@ -39,18 +49,22 @@ internal class TransactionSubmission(
     private var preparedIdentity:SubmissionIdentity?=null
     private var preparedStore:TransactionRequestStorage?=null
     private var acknowledgedTransaction:AcknowledgedTransaction?=null
+    var editReview by mutableStateOf<EditReview?>(null); private set
     var needsConfirmation by mutableStateOf(false);private set
     fun requireEditable(){require(!needsConfirmation){"请先确认刚才那笔保存的结果"}}
-    fun detachForLogout(){request=null;activeIdentity=null;preparedIdentity=null;preparedStore=null;needsConfirmation=false} // Encrypted per-UID request is retained.
+    fun detachForLogout(){request=null;activeIdentity=null;preparedIdentity=null;preparedStore=null;needsConfirmation=false;editReview=null} // Encrypted per-UID request is retained.
     fun takeAcknowledgedTransaction():AcknowledgedTransaction?=acknowledgedTransaction.also{acknowledgedTransaction=null}
     fun hasPendingCandidate():Boolean = pendingIndex?.hasAny() ?: true
-    private fun verify(request:Request,identity:SubmissionIdentity){
+    private fun verify(request:Request,identity:SubmissionIdentity, recovering:Boolean=false){
         require(request.uid==identity.uid){"当前账号不能确认这笔保存"}
         val body=JSONObject(request.json)
-        require(body.id("sourceAccountId") in identity.accountIds){"无法安全核对原账户"}
-        if(body.optInt("type")==4)require(body.id("destinationAccountId") in identity.accountIds){"无法安全核对原转入账户"}
+        if (!recovering || !request.path.endsWith("modify.json")) {
+            require(body.id("sourceAccountId") in identity.accountIds){"无法安全核对原账户"}
+            if(body.optInt("type")==4)require(body.id("destinationAccountId") in identity.accountIds){"无法安全核对原转入账户"}
+        }
         require(request.path in setOf("/api/v1/transactions/add.json","/api/v1/transactions/modify.json"))
         if(request.path.endsWith("add.json"))require(body.optString("clientSessionId").isNotBlank())
+        else require(Regex("[1-9][0-9]*").matches(body.getString("id")))
     }
     private fun encoded(request:Request)=JSONObject().put("schema",1).put("origin",origin).put("uid",request.uid).put("path",request.path).put("body",request.json).put("keepOpen",request.keepOpen).toString()
     private fun decoded(value:String):Request {
@@ -61,6 +75,12 @@ internal class TransactionSubmission(
         val captured=request?:return null;val identity=activeIdentity?:return null
         if(!needsConfirmation || identity.uid!=captured.uid)return null
         val body=JSONObject(captured.json)
+        if (captured.path.endsWith("modify.json") && (body.id("sourceAccountId") !in identity.accounts ||
+            (body.optInt("type") == 4 && body.id("destinationAccountId") !in identity.accounts))) {
+            body.remove("sourceAccount")
+            body.remove("destinationAccount")
+            return body
+        }
         val source=identity.accounts[body.id("sourceAccountId")]?:return null
         if(source.name.isBlank() || !Regex("[A-Z]{3}").matches(source.currency))return null
         body.put("sourceAccount",JSONObject().put("name",source.name).put("currency",source.currency))
@@ -78,7 +98,7 @@ internal class TransactionSubmission(
         val identity=identify();val store=storage(identity.uid);val value=store.read()
         if(pendingIndex!=null&&!pendingIndex.contains(identity.uid)){detachForLogout();return null}
         if(value==null){pendingIndex?.remove(identity.uid);detachForLogout();return null} // Only fresh UID + checked storage can release the old lock.
-        val restored=decoded(value);verify(restored,identity)
+        val restored=decoded(value);verify(restored,identity, recovering=true)
         request=restored;activeIdentity=identity;needsConfirmation=true
         return JSONObject(restored.json)
     }
@@ -89,19 +109,46 @@ internal class TransactionSubmission(
         val hasPending=pendingIndex?.hasAny()
         val stored=if(hasPending==false)null else store.read()
         if(pendingIndex?.contains(identity.uid)==true){
-            stored?.let{value->val restored=decoded(value);verify(restored,identity);request=restored;activeIdentity=identity;needsConfirmation=true;throw IllegalArgumentException("请先确认刚才那笔保存的结果")}
+            stored?.let{value->val restored=decoded(value);verify(restored,identity, recovering=true);request=restored;activeIdentity=identity;needsConfirmation=true;throw IllegalArgumentException("请先确认刚才那笔保存的结果")}
             pendingIndex.remove(identity.uid)
         }
-        if(hasPending!=false)stored?.let{value->val restored=decoded(value);verify(restored,identity);request=restored;activeIdentity=identity;needsConfirmation=true;throw IllegalArgumentException("请先确认刚才那笔保存的结果")}
+        if(hasPending!=false)stored?.let{value->val restored=decoded(value);verify(restored,identity, recovering=true);request=restored;activeIdentity=identity;needsConfirmation=true;throw IllegalArgumentException("请先确认刚才那笔保存的结果")}
         preparedIdentity=identity
         preparedStore=store
         verify(Request(identity.uid,if(payload.has("id"))"/api/v1/transactions/modify.json" else "/api/v1/transactions/add.json",payload.toString(),false),identity)
         }finally{onTiming("prepare",(System.nanoTime()-started)/1_000_000)}
     }
     private suspend fun post(captured:Request):JSONObject{
-        val result=send(captured.path,JSONObject(captured.json))
-        if(result !is JSONObject || !Regex("[1-9][0-9]*").matches(result.id()))throw ApiFailure(200,"服务响应异常，保存结果仍需确认")
+        val body = JSONObject(captured.json)
+        val result = send(captured.path, body)
+        if (result !is JSONObject || !Regex("[1-9][0-9]*").matches(result.id()) ||
+            (captured.path.endsWith("modify.json") && result.id() != body.id())) {
+            throw ApiFailure(200, "服务响应异常，保存结果仍需确认")
+        }
         return result
+    }
+    private suspend fun reconcile(captured: Request, accepted: EditReview?): JSONObject? {
+        val body = JSONObject(captured.json)
+        val row = try { readTransaction(body.getString("id")) } catch (error: ApiFailure) {
+            if (error.httpStatus != 400 || error.code != 205001 || error.sessionExpired) throw error
+            if (accepted?.unavailable == true) return null
+            throw EditReview(null, "当前账号未找到原账单。可以重新读取，或结束本次核对。").also { editReview = it }
+        }
+        val differences = transactionDifferences(body, row)
+        if (differences.isNotEmpty() && accepted?.stillMatches(row) != true) {
+            throw EditReview(row, "线上账单与本次修改有差异：" + differences.joinToString("、"))
+                .also { editReview = it }
+        }
+        return row
+    }
+    private fun finish(captured: Request, store: TransactionRequestStorage, result: JSONObject?): Boolean {
+        val started = System.nanoTime()
+        store.clear()
+        pendingIndex?.remove(captured.uid)
+        acknowledgedTransaction = result?.let { AcknowledgedTransaction(it.id(), JSONObject(it.toString()), captured.keepOpen) }
+        detachForLogout()
+        onTiming("cleanup", (System.nanoTime() - started) / 1_000_000)
+        return captured.keepOpen
     }
     suspend fun submit(path:String,payload:JSONObject,keepOpen:Boolean):Boolean {
         val started=System.nanoTime()
@@ -113,32 +160,35 @@ internal class TransactionSubmission(
             try { store.write(encoded(captured)) } catch(error:Exception) { pendingIndex?.remove(identity.uid);throw error } // Checked durable encryption completes before any HTTP mutation.
             finally{onTiming("durable_write",(System.nanoTime()-durableStarted)/1_000_000)}
             request=captured;activeIdentity=identity;needsConfirmation=true
-            val result=try{post(captured)}catch(error:Exception){
-                // Only the version conflict is guaranteed to precede mutation. A 500,
-                // including attachment-token generation failure, may follow a commit.
-                if(error is ApiFailure && error.code==206013 && error.httpStatus==409){store.clear();pendingIndex?.remove(identity.uid);detachForLogout()}
+            val result=try{post(captured)}catch(error:ApiFailure){
+                // A 500 (including attachment-token generation failure) may follow a commit.
+                if(captured.path.endsWith("modify.json") && error.httpStatus==400 && error.code==200004)
+                    return finish(captured, store, reconcile(captured, null))
+                if(error.code==206013 && error.httpStatus==409){store.clear();pendingIndex?.remove(identity.uid);detachForLogout()}
                 throw error
             }
-            acknowledgedTransaction=AcknowledgedTransaction(result.id(),JSONObject(result.toString()),captured.keepOpen)
-            val cleanupStarted=System.nanoTime();store.clear();pendingIndex?.remove(identity.uid);onTiming("cleanup",(System.nanoTime()-cleanupStarted)/1_000_000);detachForLogout();return captured.keepOpen
+            return finish(captured, store, result)
         }finally{onTiming("submit",(System.nanoTime()-started)/1_000_000)}
     }
-    suspend fun retry():Boolean {
+    suspend fun retry(acceptLatest: Boolean = false):Boolean {
         val started=System.nanoTime()
         try{
+            val accepted = if (acceptLatest) checkNotNull(editReview) else null
             activeIdentity=null
+            editReview=null
             val identity=identify();val store=storage(identity.uid)
             require(pendingIndex?.contains(identity.uid) != false){"没有待确认的保存"}
-            val captured=decoded(checkNotNull(store.read()){"没有待确认的保存"});verify(captured,identity)
+            val captured=decoded(checkNotNull(store.read()){"没有待确认的保存"});verify(captured,identity, recovering=true)
             require(request==null || request==captured){"待确认内容发生变化"}
             request=captured;activeIdentity=identity;needsConfirmation=true
+            if (captured.path.endsWith("modify.json")) return finish(captured, store, reconcile(captured, accepted))
+            check(!acceptLatest)
             val result=try { post(captured) } catch(error:ApiFailure) {
                 // Server confirms this request did not commit; ambiguous failures stay durable.
                 if(error.code==206013 && error.httpStatus==409) { store.clear();pendingIndex?.remove(identity.uid);detachForLogout() }
                 throw error
             }
-            acknowledgedTransaction=AcknowledgedTransaction(result.id(),JSONObject(result.toString()),captured.keepOpen)
-            store.clear();pendingIndex?.remove(identity.uid);detachForLogout();return captured.keepOpen
+            return finish(captured, store, result)
         }finally{onTiming("retry",(System.nanoTime()-started)/1_000_000)}
     }
 }
